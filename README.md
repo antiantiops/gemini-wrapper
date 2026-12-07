@@ -514,3 +514,11 @@ curl -X DELETE http://localhost:8080/v1/sessions/<id> \
 ```
 
 The wrapper does not enable `--dangerously-skip-permissions`. `agy` keeps its permission policy; sandbox remains enabled by default. Native sessions are process-local: restart clears wrapper session IDs. The returned agy conversation ID is forwarded for future resume support, but this release does not persist or resume sessions after restart.
+
+### Experimental Antigravity ACP text chat
+
+On an isolated, non-root test runtime, verify `agy acp --help` and sign in with `agy acp --login` as the account running the wrapper, using the same `ANTIGRAVITY_HOME` and `ANTIGRAVITY_CONFIG_DIR`. Keep that login state with `agy`; the wrapper does not take an OAuth credential. Set `OPENAI_API_KEY` and `ANTIGRAVITY_ACP_ENABLED=true`. In an OpenAI-compatible client such as 9router, use the wrapper URL ending in `/v1`, that wrapper API key, and model `antigravity-acp`.
+
+Only `POST /v1/chat/completions` with plain string messages and `stream: false` is supported for this model. It uses the local `agy` default model, starts a fresh ACP session per request, and accepts one concurrent request. Images, tools, sampling settings, and streaming are not supported. Existing backends do not change. Unset `ANTIGRAVITY_ACP_ENABLED` to disable it.
+
+Keep this experimental endpoint private. Use a dedicated `agy` profile with explicit deny rules for file, command, browser/web, and MCP actions, and do not mount project files, host sockets, or unrelated credentials. The wrapper denies ACP permission requests and exposes no ACP client file or terminal methods; neither is a sandbox for tools that `agy` itself can run. See Google's [ACP guide](https://antigravity.google/docs/cli/acp/) and [permissions guide](https://antigravity.google/docs/permissions/?tab=cli).
