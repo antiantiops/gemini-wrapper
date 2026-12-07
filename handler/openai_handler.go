@@ -24,7 +24,11 @@ func (h *OpenAIHandler) ListModels(c *echo.Context) error {
 	if h == nil || h.service == nil {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 500, Type: "server_error", Code: "backend_unavailable", Message: "OpenAI adapter is not initialized"})
 	}
-	return c.JSON(http.StatusOK, h.service.ListModels())
+	models := h.service.ListModels()
+	if agyACPEnabled() {
+		models.Data = append(models.Data, model.OpenAIModel{ID: agyACPModel, Object: "model", OwnedBy: "antigravity"})
+	}
+	return c.JSON(http.StatusOK, models)
 }
 
 func (h *OpenAIHandler) CreateChatCompletion(c *echo.Context) error {
@@ -37,6 +41,16 @@ func (h *OpenAIHandler) CreateChatCompletion(c *echo.Context) error {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 400, Type: "invalid_request_error", Code: "invalid_json", Message: "Invalid JSON body"})
 	}
 
+	if req.Model == agyACPModel {
+		if !agyACPEnabled() {
+			return writeOpenAIError(c, agyACPError(http.StatusNotFound, "model_not_found", "Model not found"))
+		}
+		resp, err := createAGYACPCompletion(c.Request().Context(), req)
+		if err != nil {
+			return writeOpenAIError(c, err)
+		}
+		return c.JSON(http.StatusOK, resp)
+	}
 	if req.Stream {
 		return h.streamChatCompletion(c, req)
 	}
