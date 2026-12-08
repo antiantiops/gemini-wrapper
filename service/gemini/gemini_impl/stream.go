@@ -46,7 +46,25 @@ func (s *GeminiService) Stream(ctx context.Context, question, modelName string, 
 	if question == "" {
 		return nil, fmt.Errorf("question is required")
 	}
-	args := []string{"--print", question, "--output-format", "stream-json"}
+	const maxArgvPromptBytes = 100 * 1024
+	promptArg := question
+	if len(question) > maxArgvPromptBytes {
+		tmpFile, err := os.CreateTemp("", "agy-prompt-*.txt")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create temp file for prompt: %w", err)
+		}
+		promptTmpFile := tmpFile.Name()
+		defer os.Remove(promptTmpFile)
+		if _, err := tmpFile.WriteString(question); err != nil {
+			_ = tmpFile.Close()
+			return nil, fmt.Errorf("failed to write prompt to temp file: %w", err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close temp file for prompt: %w", err)
+		}
+		promptArg = "@" + promptTmpFile
+	}
+	args := []string{"--print", promptArg, "--output-format", "stream-json"}
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
 	}
