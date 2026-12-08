@@ -24,7 +24,7 @@ func (h *OpenAIHandler) ListModels(c *echo.Context) error {
 	if h == nil || h.service == nil {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 500, Type: "server_error", Code: "backend_unavailable", Message: "OpenAI adapter is not initialized"})
 	}
-	return c.JSON(http.StatusOK, h.service.ListModels())
+	return c.JSON(http.StatusOK, h.service.ListModels(c.Request().Context()))
 }
 
 func (h *OpenAIHandler) CreateChatCompletion(c *echo.Context) error {
