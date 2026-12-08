@@ -37,7 +37,7 @@ func (h *OpenAIHandler) CreateChatCompletion(c *echo.Context) error {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 400, Type: "invalid_request_error", Code: "invalid_json", Message: "Invalid JSON body"})
 	}
 
-	prepared, cleanup, err := openai.PrepareChatImages(req)
+	prepared, cleanup, err := openai.PrepareChatAttachments(req)
 	if err != nil {
 		return writeOpenAIError(c, err)
 	}
