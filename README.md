@@ -315,10 +315,11 @@ Authentication behavior for `/v1/*` depends on container environment:
 
 ### Optional model fallback (`FALLBACK_MODEL`)
 
-You can configure fallback models for capacity/rate-limit errors (for example when a Pro model is exhausted):
+You can configure fallback models for capacity/rate-limit errors (for example when a primary model is exhausted):
 
-- Supports bracket list: `FALLBACK_MODEL=[Gemini 3.8 Flash (Medium),Gemini 3.8 Flash (Low)]`
-- Supports comma-separated list: `FALLBACK_MODEL=Gemini 3.8 Flash (Medium),Gemini 3.8 Flash (Low)`
+- Supports bracket list: `FALLBACK_MODEL=[gemini-4-neon-high,antigravity-default]`
+- Supports comma-separated list: `FALLBACK_MODEL=gemini-4-neon-high,antigravity-default`
+- Use live model IDs from `GET /v1/models` / `agy models` as-is, or `antigravity-default` as the sentinel that lets `agy` use its session default without `--model`.
 - Retry happens in listed order.
 - On successful fallback, logs show the fallback attempt and success model.
 - OpenAI-compatible responses return the actual `model` used after fallback.
@@ -330,7 +331,7 @@ docker rm -f gemini-wrapper
 docker run -d -p 8080:8080 \
   -v ~/.gemini:/app/.gemini \
   -e OPENAI_API_KEY=sk-local-demo \
-  -e "FALLBACK_MODEL=Gemini 3.8 Flash (Medium),Gemini 3.8 Flash (Low)" \
+  -e "FALLBACK_MODEL=gemini-4-neon-high,antigravity-default" \
   --name gemini-wrapper \
   antiantiops/gemini-wrapper:latest
 ```
@@ -342,7 +343,7 @@ docker rm -f gemini-wrapper
 docker run -d -p 8080:8080 `
   -v ${env:USERPROFILE}\.gemini:/app/.gemini `
   -e OPENAI_API_KEY=sk-local-demo `
-  -e "FALLBACK_MODEL=Gemini 3.8 Flash (Medium),Gemini 3.8 Flash (Low)" `
+  -e "FALLBACK_MODEL=gemini-4-neon-high,antigravity-default" `
   --name gemini-wrapper `
   antiantiops/gemini-wrapper:latest
 ```
@@ -359,7 +360,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-local-demo" \
   -d '{
-    "model": "Gemini 3.8 Flash (Medium)",
+    "model": "gemini-4-hydrogen-high",
     "messages": [
       {"role": "user", "content": "Hello"}
     ]
@@ -370,7 +371,7 @@ curl -N -X POST http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-local-demo" \
   -d '{
-    "model": "Gemini 3.8 Flash (Medium)",
+    "model": "gemini-4-hydrogen-high",
     "stream": true,
     "messages": [
       {"role": "user", "content": "Hello"}
@@ -384,22 +385,25 @@ If `OPENAI_API_KEY` is not set, you can remove the `Authorization` header.
 
 ## 🎯 Available Models
 
-These are model names accepted by the bundled `agy 1.1.8+` (run `agy models` inside the container to confirm for your version):
+Available model IDs depend on your logged-in Antigravity account and installed `agy` version. Query `GET /v1/models` (or run `agy models` inside the container) to inspect the live catalog:
 
-| Model (`agy` display name) | Notes |
-|----------------------------|-------|
-| `Gemini 3.8 Flash (Medium)` | Balanced Flash tier |
-| `Gemini 3.8 Flash (High)` | Higher-effort Flash |
-| `Gemini 3.8 Flash (Low)` | Fastest / cheapest Flash |
-| `Gemini 3.1 Pro (Low)` | Pro, lower effort |
-| `Gemini 3.1 Pro (High)` | Pro, highest quality |
-| `Claude Sonnet 4.6 (Thinking)` | Anthropic Sonnet |
-| `Claude Opus 4.6 (Thinking)` | Anthropic Opus |
-| `GPT-OSS 120B (Medium)` | Open-weight GPT-OSS |
+- `GET /v1/models` always returns the `antigravity-default` sentinel first, followed by the model IDs discovered from `agy models` for the configured account (falling back to `antigravity-default` only if `agy models` fails or times out).
+- Pass any discovered model ID as-is in `model` — the wrapper forwards unrecognized/live IDs directly to `agy --model`.
+- Omit `model` (or pass `antigravity-default`) to let `agy` use its session default without `--model`.
 
-> ⚠️ `agy` silently falls back to its default model when given an unknown name. To avoid surprises, the wrapper resolves a set of convenience **aliases** to the exact display names above, and forwards anything unrecognized as-is (with a warning in the logs).
+Observed example IDs from `agy models`:
 
-### Model aliases
+- `gemini-4-hydrogen-high`
+- `gemini-4-hydrogen-xhigh`
+- `gemini-4-neon-high`
+- `gemini-4-carbon-high`
+- `claude-opus-5-5-high`
+
+> ⚠️ `agy` silently falls back to its default model when given an unknown name. Always prefer exact live IDs returned by `GET /v1/models` or `agy models`.
+
+### Legacy model aliases (compatibility only, not guaranteed)
+
+These older convenience aliases remain mapped for backward compatibility, though their target names are not guaranteed to exist for your account or `agy` version:
 
 | Alias | Resolves to |
 |-------|-------------|
@@ -410,25 +414,23 @@ These are model names accepted by the bundled `agy 1.1.8+` (run `agy models` ins
 | `claude-opus-4.6`, `claude-opus` | `Claude Opus 4.6 (Thinking)` |
 | `gpt-oss-120b`, `gpt-oss` | `GPT-OSS 120B (Medium)` |
 
-If you omit `model` (or send `antigravity-default`), the wrapper does **not** pass `--model` and lets `agy` use its session default.
-
 **Examples:**
 
 ```bash
-# Use a Flash tier
+# Use a live discovered model ID as-is
 curl -X POST http://localhost:8080/api/ask \
   -H "Content-Type: application/json" \
-  -d '{"question": "Hi!", "model": "Gemini 3.8 Flash (Low)"}'
+  -d '{"question": "Hi!", "model": "gemini-4-hydrogen-high"}'
 
-# Default (no model) - agy picks its session default
+# Default (no model, or "antigravity-default") - agy picks its session default
 curl -X POST http://localhost:8080/api/ask \
   -H "Content-Type: application/json" \
   -d '{"question": "Explain Docker"}'
 
-# High quality via alias
+# Another live discovered model ID
 curl -X POST http://localhost:8080/api/ask \
   -H "Content-Type: application/json" \
-  -d '{"question": "Write a research outline on AI", "model": "claude-opus"}'
+  -d '{"question": "Write a research outline on AI", "model": "claude-opus-5-5-high"}'
 ```
 
 ---

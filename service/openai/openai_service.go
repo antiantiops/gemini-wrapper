@@ -6,7 +6,7 @@ import (
 )
 
 type Service interface {
-	ListModels() model.OpenAIModelListResponse
+	ListModels(ctx context.Context) model.OpenAIModelListResponse
 	CreateChatCompletion(req model.OpenAIChatCompletionRequest) (model.OpenAIChatCompletionResponse, error)
 	StreamChatCompletion(ctx context.Context, req model.OpenAIChatCompletionRequest, emit func(delta string) error) (model.OpenAIChatCompletionResponse, error)
 	CreateCompletion(req model.OpenAICompletionRequest) (model.OpenAICompletionResponse, error)

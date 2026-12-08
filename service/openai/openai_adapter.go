@@ -27,13 +27,22 @@ func NewGeminiAdapter(geminiService gemini.GeminiService) *AntigravityAdapter {
 	return NewAntigravityAdapter(geminiService)
 }
 
-func (a *AntigravityAdapter) ListModels() model.OpenAIModelListResponse {
+func (a *AntigravityAdapter) ListModels(ctx context.Context) model.OpenAIModelListResponse {
 	now := time.Now().Unix()
+	data := []model.OpenAIModel{
+		{ID: "antigravity-default", Object: "model", Created: now, OwnedBy: "antigravity"},
+	}
+	for _, id := range gemini_impl.ListModels(ctx) {
+		data = append(data, model.OpenAIModel{
+			ID:      id,
+			Object:  "model",
+			Created: now,
+			OwnedBy: "antigravity",
+		})
+	}
 	return model.OpenAIModelListResponse{
 		Object: "list",
-		Data: []model.OpenAIModel{
-			{ID: "antigravity-default", Object: "model", Created: now, OwnedBy: "antigravity"},
-		},
+		Data:   data,
 	}
 }
 
@@ -397,7 +406,6 @@ func (a *AntigravityAdapter) StreamResponse(ctx context.Context, req model.OpenA
 	now := time.Now().Unix()
 	return model.OpenAIResponse{ID: fmt.Sprintf("resp-%d", time.Now().UnixNano()), Object: "response", CreatedAt: now, Status: "completed", Model: modelName, Output: []model.OpenAIResponseOutput{{Type: "message", Role: "assistant", Content: []model.OpenAIResponseContent{{Type: "output_text", Text: answer.String()}}}}, OutputText: answer.String(), Usage: model.OpenAIUsage{PromptTokens: estimateTokens(prompt), CompletionTokens: estimateTokens(answer.String()), TotalTokens: estimateTokens(prompt) + estimateTokens(answer.String())}}, nil
 }
-
 
 type toolChoiceConfig struct {
 	mode     string // "none", "auto", "required", "named"
