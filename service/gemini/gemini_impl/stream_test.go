@@ -1,6 +1,13 @@
 package gemini_impl
 
-import "testing"
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestParseAgyStreamEventExtractsTextDelta(t *testing.T) {
 	event, err := parseAgyStreamEvent([]byte(`{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"hello"}}`))
@@ -26,4 +33,107 @@ func TestParseAgyStreamEventRejectsMalformedJSON(t *testing.T) {
 	if _, err := parseAgyStreamEvent([]byte(`not-json`)); err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+func TestStreamLargePromptUsesAtFileAndCleansUp(t *testing.T) {
+	baseDir := t.TempDir()
+	promptTmpDir := filepath.Join(baseDir, "tmp")
+	if err := os.MkdirAll(promptTmpDir, 0o700); err != nil {
+		t.Fatalf("mkdir tmp: %v", err)
+	}
+	fakeAgy := filepath.Join(baseDir, "agy")
+	script := `#!/bin/sh
+set -eu
+printf '%s' "$2" > "$FAKE_AGY_ARG_FILE"
+case "$2" in
+  @*)
+    cat "${2#@}" > "$FAKE_AGY_CONTENT_FILE"
+    ;;
+esac
+if [ "${FAKE_AGY_FAIL:-0}" = "1" ]; then
+  echo "boom" >&2
+  exit 1
+fi
+printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"ok-delta"}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+
+	largePrompt := strings.Repeat("a", 130*1024) + "\nEND_TAIL_MARKER"
+	svc := &GeminiService{}
+
+	setupEnv := func(t *testing.T, fail string) (string, string) {
+		t.Helper()
+		subDir := t.TempDir()
+		argFile := filepath.Join(subDir, "arg.txt")
+		contentFile := filepath.Join(subDir, "content.txt")
+		t.Setenv("TMPDIR", promptTmpDir)
+		t.Setenv("ANTIGRAVITY_CLI_COMMAND", fakeAgy)
+		t.Setenv("ANTIGRAVITY_HOME", subDir)
+		t.Setenv("ANTIGRAVITY_CONFIG_DIR", subDir)
+		t.Setenv("ANTIGRAVITY_WORKDIR", subDir)
+		t.Setenv("FAKE_AGY_ARG_FILE", argFile)
+		t.Setenv("FAKE_AGY_CONTENT_FILE", contentFile)
+		t.Setenv("FAKE_AGY_FAIL", fail)
+		return argFile, contentFile
+	}
+
+	t.Run("success", func(t *testing.T) {
+		argFile, contentFile := setupEnv(t, "0")
+		var deltas []string
+		_, err := svc.Stream(context.Background(), largePrompt, "", func(ev StreamEvent) error {
+			if ev.Delta != "" {
+				deltas = append(deltas, ev.Delta)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Stream returned error: %v", err)
+		}
+		if len(deltas) != 1 || deltas[0] != "ok-delta" {
+			t.Fatalf("unexpected deltas: %#v", deltas)
+		}
+		argBytes, err := os.ReadFile(argFile)
+		if err != nil {
+			t.Fatalf("read argFile: %v", err)
+		}
+		arg := string(argBytes)
+		if !strings.HasPrefix(arg, "@") {
+			t.Fatalf("expected @file arg, got %q", arg)
+		}
+		promptPath := strings.TrimPrefix(arg, "@")
+		gotPrompt, err := os.ReadFile(contentFile)
+		if err != nil {
+			t.Fatalf("read contentFile: %v", err)
+		}
+		if !bytes.Equal(gotPrompt, []byte(largePrompt)) {
+			t.Fatalf("prompt mismatch: got %d bytes, want %d bytes", len(gotPrompt), len(largePrompt))
+		}
+		if _, err := os.Stat(promptPath); !os.IsNotExist(err) {
+			t.Fatalf("expected temp file %q removed, stat err=%v", promptPath, err)
+		}
+	})
+
+	t.Run("error_cleanup", func(t *testing.T) {
+		argFile, _ := setupEnv(t, "1")
+		_, err := svc.Stream(context.Background(), largePrompt, "", func(ev StreamEvent) error {
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected error on failing agy")
+		}
+		argBytes, err := os.ReadFile(argFile)
+		if err != nil {
+			t.Fatalf("read argFile: %v", err)
+		}
+		arg := string(argBytes)
+		if !strings.HasPrefix(arg, "@") {
+			t.Fatalf("expected @file arg, got %q", arg)
+		}
+		promptPath := strings.TrimPrefix(arg, "@")
+		if _, err := os.Stat(promptPath); !os.IsNotExist(err) {
+			t.Fatalf("expected temp file %q removed after error, stat err=%v", promptPath, err)
+		}
+	})
 }
