@@ -7,6 +7,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,38 +108,72 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 			if part["type"] != "image_url" {
 				continue
 			}
-			if count >= maxChatImages {
-				cleanup()
-				return req, func() {}, invalidImage()
-			}
 			imageURL, _ := part["image_url"].(map[string]interface{})
 			uri, _ := imageURL["url"].(string)
+			declared, detected := "non_data", "unknown"
+			var cfg image.Config
+			var data []byte
+			encodedLen := 0
+			reject := func(reason string) (model.OpenAIChatCompletionRequest, func(), error) {
+				cleanup()
+				log.Printf("image_rejected reason=%s image_index=%d message=%d part=%d declared=%s detected=%s encoded_len=%d bytes=%d prior_bytes=%d width=%d height=%d", reason, count+1, i+1, j+1, declared, detected, encodedLen, len(data), total, cfg.Width, cfg.Height)
+				return req, func() {}, invalidImage()
+			}
+			if count >= maxChatImages {
+				return reject("count_limit")
+			}
 			var prefix, ext string
 			switch {
 			case strings.HasPrefix(uri, "data:image/png;base64,"):
-				prefix, ext = "data:image/png;base64,", ".png"
+				prefix, ext, declared = "data:image/png;base64,", ".png", "png"
 			case strings.HasPrefix(uri, "data:image/jpeg;base64,"):
-				prefix, ext = "data:image/jpeg;base64,", ".jpg"
+				prefix, ext, declared = "data:image/jpeg;base64,", ".jpg", "jpeg"
 			default:
-				cleanup()
-				return req, func() {}, invalidImage()
+				if strings.HasPrefix(uri, "data:") {
+					declared = "other"
+					for _, kind := range []string{"webp", "heic", "heif", "jpg", "avif"} {
+						if strings.HasPrefix(uri, "data:image/"+kind+";base64,") {
+							declared = kind
+							break
+						}
+					}
+					if _, payload, ok := strings.Cut(uri, ","); ok {
+						encodedLen = len(payload)
+					}
+				}
+				return reject("unsupported_uri")
 			}
 			encoded := strings.TrimPrefix(uri, prefix)
-			if len(encoded) > base64.StdEncoding.EncodedLen(maxImageBytes-total) {
-				cleanup()
-				return req, func() {}, invalidImage()
+			encodedLen = len(encoded)
+			if encodedLen > base64.StdEncoding.EncodedLen(maxImageBytes-total) {
+				return reject("encoded_limit")
 			}
-			data, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil || len(data) == 0 || len(data) > maxImageBytes-total {
-				cleanup()
-				return req, func() {}, invalidImage()
+			var err error
+			data, err = base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				return reject("invalid_base64")
+			}
+			if len(data) == 0 {
+				return reject("empty")
+			}
+			if len(data) > maxImageBytes-total {
+				return reject("bytes_limit")
 			}
 			cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-			if err != nil || (format != "png" && format != "jpeg") ||
-				(format == "png" && ext != ".png") || (format == "jpeg" && ext != ".jpg") ||
-				cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageSide || cfg.Height > maxImageSide || cfg.Width > maxImagePixels/cfg.Height {
-				cleanup()
-				return req, func() {}, invalidImage()
+			if format == "png" || format == "jpeg" {
+				detected = format
+			}
+			switch {
+			case err != nil:
+				return reject("decode_config")
+			case detected != declared:
+				return reject("format_mismatch")
+			case cfg.Width <= 0 || cfg.Height <= 0:
+				return reject("invalid_dimensions")
+			case cfg.Width > maxImageSide || cfg.Height > maxImageSide:
+				return reject("side_limit")
+			case cfg.Width > maxImagePixels/cfg.Height:
+				return reject("pixel_limit")
 			}
 			name := fmt.Sprintf("image-%d%s", count, ext)
 			path, err := store(name, data)
