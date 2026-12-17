@@ -21,7 +21,6 @@ const (
 	maxChatAudioBytes = 24 << 20
 	maxImageBytes     = 16 << 20
 	maxImageSide      = 8192
-	maxImagePixels    = 24_000_000
 )
 
 // PrepareChatAttachments replaces supported inline image and audio parts with private, absolute @file refs.
@@ -172,8 +171,6 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 				return reject("invalid_dimensions")
 			case cfg.Width > maxImageSide || cfg.Height > maxImageSide:
 				return reject("side_limit")
-			case cfg.Width > maxImagePixels/cfg.Height:
-				return reject("pixel_limit")
 			}
 			name := fmt.Sprintf("image-%d%s", count, ext)
 			path, err := store(name, data)
