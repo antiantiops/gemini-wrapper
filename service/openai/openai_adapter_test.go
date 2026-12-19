@@ -1,11 +1,13 @@
 package openai
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"gemini-wrapper/model"
+	"gemini-wrapper/service/gemini/gemini_impl"
 )
 
 type fakeGeminiService struct {
@@ -250,6 +252,77 @@ func TestCreateChatCompletionUsesResolvedModelFromStatus(t *testing.T) {
 	}
 }
 
+type toolRetryService struct {
+	fakeGeminiService
+	answers []string
+	calls   int
+}
+
+func (f *toolRetryService) Ask(_, _ string) (string, *model.GeminiStatus, error) {
+	f.calls++
+	return f.answers[f.calls-1], nil, nil
+}
+
+func (f *toolRetryService) Stream(_ context.Context, prompt, modelName string, emit func(gemini_impl.StreamEvent) error) (*model.GeminiStatus, error) {
+	answer, _, err := f.Ask(prompt, modelName)
+	if err != nil {
+		return nil, err
+	}
+	return nil, emit(gemini_impl.StreamEvent{Delta: answer})
+}
+
+func TestAutoToolResponseRetry(t *testing.T) {
+	invalid := `{"tool_calls":[{"name":"unknown","arguments":{}}]}`
+	valid := `{"tool_calls":[{"name":"read_file","arguments":{}}]}`
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name    string
+			answers []string
+			want    string
+		}{
+			{"retry", []string{invalid, valid}, "tool_calls"},
+			{"reject", []string{invalid, invalid}, "error"},
+			{"retry prose", []string{invalid, "ordinary prose"}, "error"},
+			{"empty", []string{`{"tool_calls":[]}`, invalid}, "error"},
+			{"prose", []string{"ordinary prose"}, "stop"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc := &toolRetryService{answers: tc.answers}
+				a := NewGeminiAdapter(svc)
+				req := model.OpenAIChatCompletionRequest{Messages: []model.OpenAIChatMessage{{Role: "user", Content: "test"}}, Tools: []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file"}}}}
+				var resp model.OpenAIChatCompletionResponse
+				var err error
+				if stream {
+					resp, err = a.StreamChatCompletion(context.Background(), req, func(delta string) error { t.Fatalf("unexpected raw delta: %s", delta); return nil })
+				} else {
+					resp, err = a.CreateChatCompletion(req)
+				}
+				if svc.calls != len(tc.answers) {
+					t.Fatalf("calls=%d, want %d", svc.calls, len(tc.answers))
+				}
+				if tc.want == "error" {
+					if e, ok := err.(*APIError); !ok || e.Code != "invalid_tool_call" {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return
+				}
+				if err != nil || len(resp.Choices) != 1 || resp.Choices[0].FinishReason != tc.want {
+					t.Fatalf("unexpected response: %#v, %v", resp, err)
+				}
+			})
+		}
+	}
+}
+
+func TestHasToolCallEnvelope(t *testing.T) {
+	if !hasToolCallEnvelope("```json\n{\"tool_calls\":[{\"name\":\"missing\"}]}\n```") {
+		t.Fatal("expected fenced tool_calls envelope detection")
+	}
+	if hasToolCallEnvelope("ordinary prose") || hasToolCallEnvelope(`{"tool_calls":null}`) {
+		t.Fatal("ordinary prose and empty envelope must not be detected")
+	}
+}
+
 func TestParseToolCalls(t *testing.T) {
 	raw := "```json\n{\"tool_calls\": [{\"id\": \"call_123\", \"type\": \"function\", \"function\": {\"name\": \"read_file\", \"arguments\": \"{\\\"path\\\": \\\"README.md\\\"}\"}}]}\n```"
 	calls, ok := parseToolCalls(raw)
@@ -327,7 +400,6 @@ func TestParseToolCallsIgnoresPlaceholdersAndEmpty(t *testing.T) {
 	}
 }
 
-
 func TestParseToolChoice(t *testing.T) {
 	if cfg := parseToolChoice(nil); cfg.mode != "auto" {
 		t.Fatalf("expected auto, got %s", cfg.mode)
@@ -339,7 +411,7 @@ func TestParseToolChoice(t *testing.T) {
 		t.Fatalf("expected required, got %s", cfg.mode)
 	}
 	namedMap := map[string]interface{}{
-		"type": "function",
+		"type":     "function",
 		"function": map[string]interface{}{"name": "read_file"},
 	}
 	if cfg := parseToolChoice(namedMap); cfg.mode != "named" || cfg.funcName != "read_file" {
@@ -354,7 +426,7 @@ func TestValidateToolCalls(t *testing.T) {
 			Function: model.OpenAIFunctionDefinition{
 				Name: "read_file",
 				Parameters: map[string]interface{}{
-					"type": "object",
+					"type":     "object",
 					"required": []interface{}{"filePath"},
 				},
 			},
