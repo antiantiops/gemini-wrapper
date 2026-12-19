@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -393,6 +394,74 @@ printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response
 				}
 				if err != nil || len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "tool_calls" || resp.Choices[0].Message.Content != nil {
 					t.Fatalf("unexpected response: %#v, %v", resp, err)
+				}
+			})
+		}
+	}
+}
+
+func TestEmptyClientToolOutput(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		for _, tc := range []struct{ name, first, retry, choice, want, code string }{
+			{"metadata only then text", "", "hello", "auto", "stop", ""},
+			{"whitespace then tool", " ", `{"tool_calls":[{"name":"read_file","arguments":{}}]}`, "auto", "tool_calls", ""},
+			{"empty twice", "", "", "auto", "error", "empty_response"},
+			{"required then text", "", "hello", "required", "error", "invalid_tool_call"},
+			{"required then tool", "", `{"tool_calls":[{"name":"read_file","arguments":{}}]}`, "required", "tool_calls", ""},
+		} {
+			t.Run(fmt.Sprintf("stream=%t/%s", streaming, tc.name), func(t *testing.T) {
+				dir := t.TempDir()
+				cli := filepath.Join(dir, "agy")
+				count := filepath.Join(dir, "calls")
+				first, _ := json.Marshal(map[string]interface{}{"event": "step_update", "step_update": map[string]interface{}{"step_type": "agent_response", "text_delta": tc.first}})
+				retry, _ := json.Marshal(map[string]interface{}{"event": "step_update", "step_update": map[string]interface{}{"step_type": "agent_response", "text_delta": tc.retry}})
+				script := `#!/bin/sh
+set -eu
+printf 'call\n' >> "$FAKE_COUNT"
+case "$2" in
+  *'[CORRECTIVE RETRY]'*) printf '%s\n' "$FAKE_RETRY" ;;
+  *) if [ "$FAKE_FIRST_EMPTY" != true ]; then printf '%s\n' "$FAKE_FIRST"; fi ;;
+esac
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS"}}'
+`
+				if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("ANTIGRAVITY_CLI_COMMAND", cli)
+				t.Setenv("ANTIGRAVITY_HOME", dir)
+				t.Setenv("ANTIGRAVITY_CONFIG_DIR", dir)
+				t.Setenv("ANTIGRAVITY_WORKDIR", dir)
+				t.Setenv("FAKE_COUNT", count)
+				t.Setenv("FAKE_FIRST_EMPTY", fmt.Sprint(tc.first == ""))
+				t.Setenv("FAKE_FIRST", string(first))
+				t.Setenv("FAKE_RETRY", string(retry))
+				a := NewGeminiAdapter(&gemini_impl.GeminiService{})
+				req := model.OpenAIChatCompletionRequest{Messages: []model.OpenAIChatMessage{{Role: "user", Content: "test"}}, Tools: []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file"}}}, ToolChoice: tc.choice}
+				var resp model.OpenAIChatCompletionResponse
+				var err error
+				if streaming {
+					resp, err = a.StreamChatCompletion(context.Background(), req, func(delta string) error { t.Fatalf("unexpected raw delta: %q", delta); return nil })
+				} else {
+					resp, err = a.CreateChatCompletion(req)
+				}
+				calls, readErr := os.ReadFile(count)
+				if readErr != nil || string(calls) != "call\ncall\n" {
+					t.Fatalf("expected exactly two CLI calls, got %q; response=%+v err=%v", calls, resp, err)
+				}
+				if tc.want == "error" {
+					if apiErr, ok := err.(*APIError); !ok || apiErr.HTTPStatus != 502 || apiErr.Code != tc.code {
+						t.Fatalf("expected 502 %s, got %v", tc.code, err)
+					}
+					return
+				}
+				if err != nil || len(resp.Choices) != 1 || resp.Choices[0].FinishReason != tc.want || resp.Usage.CompletionTokens == 0 {
+					t.Fatalf("unexpected response: %+v, %v", resp, err)
+				}
+				if tc.want == "stop" && resp.Choices[0].Message.Content != tc.retry {
+					t.Fatalf("unexpected text: %+v", resp.Choices[0])
+				}
+				if tc.want == "tool_calls" && (resp.Choices[0].Message.Content != nil || len(resp.Choices[0].Message.ToolCalls) != 1) {
+					t.Fatalf("invalid tool call: %+v", resp.Choices[0])
 				}
 			})
 		}

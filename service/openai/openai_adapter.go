@@ -553,6 +553,7 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		return answer.String(), status, err
 	}
 	question := prompt
+	strictRetry := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", nil, nil, err
@@ -561,10 +562,17 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		if err != nil && !errors.Is(err, errNativeTool) {
 			return "", status, nil, err
 		}
+		if err == nil && strings.TrimSpace(answer) == "" {
+			if attempt == 1 {
+				return "", status, nil, &APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "AGY returned empty output after one retry"}
+			}
+			question = prompt + "\n\n[CORRECTIVE RETRY]: Your previous response was empty. Return a nonempty response following the original tool choice. Do not use AGY built-in tools or execute commands locally. If a client tool is needed, return only its declared tool_calls JSON envelope; otherwise answer normally if allowed by tool_choice."
+			continue
+		}
 		calls, ok := parseToolCalls(answer)
 		if err == nil {
 			err = validateToolResponse(answer, calls, tools, tc)
-			if err == nil && attempt > 0 && (!hasToolCallEnvelope(answer) || !ok) {
+			if err == nil && strictRetry && (!hasToolCallEnvelope(answer) || !ok) {
 				err = errors.New("corrective retry did not return usable tool_calls")
 			}
 		}
@@ -574,6 +582,7 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		if attempt == 1 {
 			return "", status, nil, invalidToolCallError(err)
 		}
+		strictRetry = true
 		question = correctiveToolRetryPrompt(prompt, err)
 	}
 	panic("unreachable")
