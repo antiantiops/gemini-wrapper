@@ -3,7 +3,6 @@ package gemini_impl
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,18 +138,51 @@ printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type
 	})
 }
 
-func TestStreamLargeClientPromptUsesStdin(t *testing.T) {
+func TestStreamLargeClientPromptUsesMCP(t *testing.T) {
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "agy")
-	input := filepath.Join(dir, "input.jsonl")
-	script := `#!/bin/sh
-set -eu
-[ "$1" = --print ] && [ -z "$2" ] || exit 10
-case " $* " in *' --input-format stream-json '*) ;; *) exit 11;; esac
-case " $* " in *' --sandbox '*) ;; *) exit 12;; esac
-case " $* " in *' --dangerously-skip-permissions '*) exit 13;; esac
-cat > "$FAKE_AGY_INPUT"
-printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}'
+	input := filepath.Join(dir, "prompt.txt")
+	prompt := strings.Repeat("Tiếng Việt \"quoted\"\r\n", 8000) + "END_TAIL_MARKER"
+	if err := os.WriteFile(input, []byte(prompt), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+args=sys.argv[1:]
+assert len(args[args.index('--print')+1]) < 4096
+assert '--sandbox' in args and '--no-server' in args and '--dangerously-skip-permissions' not in args
+cfg=json.loads(pathlib.Path('.agents/mcp_config.json').read_text())['mcpServers']
+assert len(cfg)==1
+name,server=next(iter(cfg.items()))
+settings=json.loads(args[args.index('--settings')+1])
+assert settings['permissions']['allow']==['mcp('+name+'/read_chunk)']
+assert 'read_file(*)' in settings['permissions']['deny']
+assert server['tools']['read_chunk']['eager'] is True
+p=subprocess.Popen([server['command'],*server['args']],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+def rpc(method,params):
+    p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':method,'params':params})+'\n');p.stdin.flush()
+    return json.loads(p.stdout.readline())
+rpc('initialize',{'protocolVersion':'2024-11-05'})
+assert rpc('tools/list',{})['result']['tools'][0]['name']=='read_chunk'
+for bad in [{'index':-1},{'index':True},{'index':1000000},{'index':0,'path':'/tmp/foo'}]:
+    assert 'error' in rpc('tools/call',{'name':'read_chunk','arguments':bad})
+expected=pathlib.Path(os.environ['FAKE_AGY_INPUT']).read_bytes().decode()
+actual='';i=0
+while len(actual)<len(expected):
+    if os.environ.get('FAKE_AGY_MISSING') and i==1:break
+    result=rpc('tools/call',{'name':'read_chunk','arguments':{'index':i}})['result']['content'][0]['text']
+    assert len(result.encode())<=8192
+    actual+=result
+    tool='mcp_'+name+'_read_chunk'
+    for state in ['ACTIVE','DONE']:
+        info={'name':tool,'parameters':{'index':i}}
+        if state=='DONE':info['output']=result
+        print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','tool_name':tool,'tool_info':info,'state':state,'step_index':i+1}}),flush=True)
+    i+=1
+p.stdin.close();p.wait(timeout=5)
+if not os.environ.get('FAKE_AGY_MISSING'):assert actual==expected
+print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','text_delta':'INTERMEDIATE'}}))
+print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'OK'}}))
 `
 	if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -161,31 +193,19 @@ printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response
 	t.Setenv("ANTIGRAVITY_CONFIG_DIR", dir)
 	t.Setenv("ANTIGRAVITY_SKIP_PERMISSIONS", "true")
 	t.Setenv("FAKE_AGY_INPUT", input)
-	prompt := strings.Repeat("Tiếng Việt \"quoted\"\n", 8000) + "END_TAIL_MARKER"
-	var answer strings.Builder
-	_, err := (&GeminiService{}).StreamClientTools(context.Background(), prompt, "", func(ev StreamEvent) error {
-		answer.WriteString(ev.Delta)
-		return nil
-	})
-	if err != nil || answer.String() != "OK" {
-		t.Fatalf("unexpected stream: %q, %v", answer.String(), err)
-	}
-	b, err := os.ReadFile(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var msg struct {
-		Event   string `json:"event"`
-		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(b, &msg); err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Count(b, []byte{'\n'}) != 1 || msg.Event != "user" || msg.Message.Role != "user" || msg.Message.Content != prompt {
-		t.Fatal("stdin did not preserve the full prompt as one NDJSON user message")
+	for _, missing := range []bool{false, true} {
+		if missing {
+			t.Setenv("FAKE_AGY_MISSING", "1")
+		}
+		var answer strings.Builder
+		_, err := (&GeminiService{}).StreamClientTools(context.Background(), prompt, "", func(ev StreamEvent) error { answer.WriteString(ev.Delta); return nil })
+		if missing {
+			if err == nil || answer.Len() != 0 {
+				t.Fatalf("incomplete MCP accepted: %q %v", answer.String(), err)
+			}
+		} else if err != nil || answer.String() != "OK" {
+			t.Fatalf("unexpected MCP result: %q %v", answer.String(), err)
+		}
 	}
 }
 

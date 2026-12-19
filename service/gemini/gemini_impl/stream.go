@@ -60,17 +60,15 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	}
 	const maxArgvPromptBytes = 100 * 1024
 	promptArg := question
-	var clientToolsInput io.Reader
+	var mcpPrompt *promptMCP
 	if clientTools && len(question) > maxArgvPromptBytes {
-		input, err := json.Marshal(map[string]interface{}{
-			"event":   "user",
-			"message": map[string]string{"role": "user", "content": question},
-		})
+		var err error
+		mcpPrompt, err = newPromptMCP(question)
 		if err != nil {
-			return nil, fmt.Errorf("failed to encode client-tools prompt: %w", err)
+			return nil, err
 		}
-		clientToolsInput = strings.NewReader(string(input) + "\n")
-		promptArg = ""
+		defer mcpPrompt.Cleanup()
+		promptArg = mcpPrompt.Prompt()
 	} else if len(question) > maxArgvPromptBytes {
 		tmpFile, err := os.CreateTemp("", "agy-prompt-*.txt")
 		if err != nil {
@@ -88,8 +86,12 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		promptArg = "@" + promptTmpFile
 	}
 	args := []string{"--print", promptArg, "--output-format", "stream-json"}
-	if clientToolsInput != nil {
-		args = append(args, "--input-format", "stream-json")
+	if mcpPrompt != nil {
+		settings, err := mcpPrompt.SettingsJSON()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--settings", string(settings), "--no-server")
 	}
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
@@ -105,10 +107,9 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		cli = "agy"
 	}
 	cmd := exec.CommandContext(ctx, cli, args...)
-	if clientToolsInput != nil {
-		cmd.Stdin = clientToolsInput
-	}
-	if workDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_WORKDIR")); workDir != "" {
+	if mcpPrompt != nil {
+		cmd.Dir = mcpPrompt.Workspace()
+	} else if workDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_WORKDIR")); workDir != "" {
 		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
 			cmd.Dir = workDir
 		}
@@ -171,6 +172,13 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		if strings.TrimSpace(event.Delta) != "" {
 			hasText = true
 		}
+		if mcpPrompt != nil {
+			if err := mcpPrompt.Observe(event); err != nil {
+				abort()
+				return nil, err
+			}
+			continue
+		}
 		if err := emit(event); err != nil {
 			abort()
 			return nil, err
@@ -187,6 +195,15 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			return nil, fmt.Errorf("antigravity stream failed: %w: %s", err, out)
 		}
 		return nil, fmt.Errorf("antigravity stream failed: %w", err)
+	}
+	if mcpPrompt != nil {
+		event, err := mcpPrompt.Finish()
+		if err != nil {
+			return nil, err
+		}
+		if err := emit(event); err != nil {
+			return nil, err
+		}
 	}
 	return nil, nil
 }
