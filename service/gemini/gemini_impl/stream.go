@@ -60,7 +60,18 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	}
 	const maxArgvPromptBytes = 100 * 1024
 	promptArg := question
-	if len(question) > maxArgvPromptBytes {
+	var clientToolsInput io.Reader
+	if clientTools && len(question) > maxArgvPromptBytes {
+		input, err := json.Marshal(map[string]interface{}{
+			"event":   "user",
+			"message": map[string]string{"role": "user", "content": question},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode client-tools prompt: %w", err)
+		}
+		clientToolsInput = strings.NewReader(string(input) + "\n")
+		promptArg = ""
+	} else if len(question) > maxArgvPromptBytes {
 		tmpFile, err := os.CreateTemp("", "agy-prompt-*.txt")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create temp file for prompt: %w", err)
@@ -77,6 +88,9 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		promptArg = "@" + promptTmpFile
 	}
 	args := []string{"--print", promptArg, "--output-format", "stream-json"}
+	if clientToolsInput != nil {
+		args = append(args, "--input-format", "stream-json")
+	}
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
 	}
@@ -91,6 +105,9 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		cli = "agy"
 	}
 	cmd := exec.CommandContext(ctx, cli, args...)
+	if clientToolsInput != nil {
+		cmd.Stdin = clientToolsInput
+	}
 	if workDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_WORKDIR")); workDir != "" {
 		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
 			cmd.Dir = workDir

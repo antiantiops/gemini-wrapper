@@ -3,6 +3,7 @@ package gemini_impl
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,6 +137,56 @@ printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type
 			t.Fatalf("expected temp file %q removed after error, stat err=%v", promptPath, err)
 		}
 	})
+}
+
+func TestStreamLargeClientPromptUsesStdin(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "agy")
+	input := filepath.Join(dir, "input.jsonl")
+	script := `#!/bin/sh
+set -eu
+[ "$1" = --print ] && [ -z "$2" ] || exit 10
+case " $* " in *' --input-format stream-json '*) ;; *) exit 11;; esac
+case " $* " in *' --sandbox '*) ;; *) exit 12;; esac
+case " $* " in *' --dangerously-skip-permissions '*) exit 13;; esac
+cat > "$FAKE_AGY_INPUT"
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}'
+`
+	if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_CLI_COMMAND", cli)
+	t.Setenv("ANTIGRAVITY_WORKDIR", dir)
+	t.Setenv("ANTIGRAVITY_HOME", dir)
+	t.Setenv("ANTIGRAVITY_CONFIG_DIR", dir)
+	t.Setenv("ANTIGRAVITY_SKIP_PERMISSIONS", "true")
+	t.Setenv("FAKE_AGY_INPUT", input)
+	prompt := strings.Repeat("Tiếng Việt \"quoted\"\n", 8000) + "END_TAIL_MARKER"
+	var answer strings.Builder
+	_, err := (&GeminiService{}).StreamClientTools(context.Background(), prompt, "", func(ev StreamEvent) error {
+		answer.WriteString(ev.Delta)
+		return nil
+	})
+	if err != nil || answer.String() != "OK" {
+		t.Fatalf("unexpected stream: %q, %v", answer.String(), err)
+	}
+	b, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg struct {
+		Event   string `json:"event"`
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(b, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(b, []byte{'\n'}) != 1 || msg.Event != "user" || msg.Message.Role != "user" || msg.Message.Content != prompt {
+		t.Fatal("stdin did not preserve the full prompt as one NDJSON user message")
+	}
 }
 
 func TestStreamTerminalResponseFallback(t *testing.T) {
