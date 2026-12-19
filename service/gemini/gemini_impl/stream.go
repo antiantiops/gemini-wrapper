@@ -133,11 +133,26 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		_ = cmd.Wait()
 		wg.Wait()
 	}
+	hasText := false
 	for scanner.Scan() {
 		event, err := parseAgyStreamEvent(scanner.Bytes())
 		if err != nil {
 			abort()
 			return nil, err
+		}
+		// AGY also supplies its complete answer in the terminal result. Use
+		// it only if no usable text delta was received, avoiding duplicates.
+		if !hasText && event.Type == "result" {
+			if result, ok := event.RawEvent["result"].(map[string]interface{}); ok {
+				if state, _ := result["status"].(string); strings.EqualFold(state, "SUCCESS") {
+					if text, ok := result["response"].(string); ok && strings.TrimSpace(text) != "" {
+						event.Delta = text
+					}
+				}
+			}
+		}
+		if strings.TrimSpace(event.Delta) != "" {
+			hasText = true
 		}
 		if err := emit(event); err != nil {
 			abort()

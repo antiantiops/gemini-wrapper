@@ -68,10 +68,6 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 	if !ok {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 500, Type: "server_error", Code: "streaming_unavailable", Message: "Response writer does not support streaming"})
 	}
-	r.Header().Set(echo.HeaderContentType, "text/event-stream")
-	r.Header().Set("Cache-Control", "no-cache")
-	r.Header().Set("Connection", "keep-alive")
-	r.WriteHeader(http.StatusOK)
 
 	completionID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	modelName := req.Model
@@ -79,26 +75,42 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		modelName = "antigravity-default"
 	}
 
-	// Send initial chunk with role
-	initialChunk := model.OpenAIChatCompletionStreamChunk{
-		ID:      completionID,
-		Object:  "chat.completion.chunk",
-		Created: time.Now().Unix(),
-		Model:   modelName,
-		Choices: []model.OpenAIChatCompletionStreamChoice{
-			{
-				Index: 0,
-				Delta: model.OpenAIChatDelta{Role: "assistant"},
+	started := false
+	startStream := func() error {
+		if started {
+			return nil
+		}
+		started = true
+		r.Header().Set(echo.HeaderContentType, "text/event-stream")
+		r.Header().Set("Cache-Control", "no-cache")
+		r.Header().Set("Connection", "keep-alive")
+		r.WriteHeader(http.StatusOK)
+		// Send initial chunk with role
+		initialChunk := model.OpenAIChatCompletionStreamChunk{
+			ID:      completionID,
+			Object:  "chat.completion.chunk",
+			Created: time.Now().Unix(),
+			Model:   modelName,
+			Choices: []model.OpenAIChatCompletionStreamChoice{
+				{
+					Index: 0,
+					Delta: model.OpenAIChatDelta{Role: "assistant"},
+				},
 			},
-		},
+		}
+		body, _ := json.Marshal(initialChunk)
+		if _, err := fmt.Fprintf(r, "data: %s\n\n", body); err != nil {
+			return err
+		}
+		flusher.Flush()
+
+		return nil
 	}
-	body, _ := json.Marshal(initialChunk)
-	if _, err := fmt.Fprintf(r, "data: %s\n\n", body); err != nil {
-		return err
-	}
-	flusher.Flush()
 
 	resp, err := h.service.StreamChatCompletion(c.Request().Context(), req, func(delta string) error {
+		if err := startStream(); err != nil {
+			return err
+		}
 		chunk := model.OpenAIChatCompletionStreamChunk{
 			ID:      completionID,
 			Object:  "chat.completion.chunk",
@@ -119,6 +131,9 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		return nil
 	})
 	if err != nil {
+		if !started {
+			return writeOpenAIError(c, err)
+		}
 		errPayload := map[string]interface{}{"error": map[string]interface{}{"message": err.Error(), "type": "server_error", "code": "stream_error"}}
 		if apiErr, ok := err.(*openai.APIError); ok {
 			errPayload["error"].(map[string]interface{})["message"] = apiErr.Message
@@ -132,6 +147,9 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		return nil
 	}
 
+	if err := startStream(); err != nil {
+		return err
+	}
 	finishReason := "stop"
 	if len(resp.Choices) > 0 {
 		choice := resp.Choices[0]

@@ -278,18 +278,40 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 		ansStr, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc)
 		ok = len(toolCalls) > 0
 	} else {
-		var answer strings.Builder
-		status, err = streaming.Stream(ctx, prompt, modelName, func(event gemini_impl.StreamEvent) error {
-			if event.Delta == "" {
+		// Retry only before meaningful content reaches the consumer. Keep
+		// leading whitespace buffered so an empty attempt never commits SSE.
+		for attempt := 0; attempt < 2; attempt++ {
+			var answer strings.Builder
+			emitted := false
+			question := prompt
+			if attempt > 0 {
+				question += "\n\n[CORRECTIVE RETRY]: Previous response was empty. Return a nonempty answer."
+			}
+			status, err = streaming.Stream(ctx, question, modelName, func(event gemini_impl.StreamEvent) error {
+				if event.Delta == "" {
+					return nil
+				}
+				answer.WriteString(event.Delta)
+				if len(req.Tools) == 0 {
+					if emitted {
+						return emit(event.Delta)
+					}
+					if strings.TrimSpace(answer.String()) != "" {
+						emitted = true
+						return emit(answer.String())
+					}
+				}
 				return nil
+			})
+			ansStr = answer.String()
+			if err != nil || strings.TrimSpace(ansStr) != "" {
+				break
 			}
-			answer.WriteString(event.Delta)
-			if len(req.Tools) == 0 {
-				return emit(event.Delta)
+			if attempt == 1 {
+				err = &APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "AGY returned empty output after one retry"}
 			}
-			return nil
-		})
-		ansStr = answer.String()
+		}
+
 		ok = false
 		if len(req.Tools) == 0 {
 			toolCalls, ok = parseToolCalls(ansStr)

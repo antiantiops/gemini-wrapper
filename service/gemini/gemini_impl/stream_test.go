@@ -137,3 +137,25 @@ printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type
 		}
 	})
 }
+
+func TestStreamTerminalResponseFallback(t *testing.T) {
+	for _, delta := range []string{"", "OK"} {
+		t.Run(delta, func(t *testing.T) {
+			cli := filepath.Join(t.TempDir(), "agy")
+			script := `#!/bin/sh
+if [ "$FAKE_DELTA" = OK ]; then printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}'; fi
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'
+`
+			if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("ANTIGRAVITY_CLI_COMMAND", cli)
+			t.Setenv("FAKE_DELTA", delta)
+			var text strings.Builder
+			_, err := (&GeminiService{}).Stream(context.Background(), "test", "", func(e StreamEvent) error { text.WriteString(e.Delta); return nil })
+			if err != nil || text.String() != "OK" {
+				t.Fatalf("text=%q err=%v", text.String(), err)
+			}
+		})
+	}
+}

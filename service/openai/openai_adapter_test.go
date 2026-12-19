@@ -626,3 +626,35 @@ func TestValidateToolCalls(t *testing.T) {
 		t.Fatalf("expected error for unknown tool")
 	}
 }
+
+func TestEmptyPlainStreamRetry(t *testing.T) {
+	for _, choice := range []string{"no-tools", "none"} {
+		for _, retry := range []string{"OK", " \n"} {
+			t.Run(choice+fmt.Sprint(len(strings.TrimSpace(retry))), func(t *testing.T) {
+				svc := &toolRetryService{answers: []string{" \n", retry}}
+				req := model.OpenAIChatCompletionRequest{Messages: []model.OpenAIChatMessage{{Role: "user", Content: "test"}}}
+				if choice == "none" {
+					req.Tools = []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file"}}}
+					req.ToolChoice = "none"
+				}
+				var content strings.Builder
+				resp, err := NewGeminiAdapter(svc).StreamChatCompletion(context.Background(), req, func(s string) error { content.WriteString(s); return nil })
+				if svc.calls != 2 {
+					t.Fatalf("calls=%d", svc.calls)
+				}
+				if strings.TrimSpace(retry) == "" {
+					if e, ok := err.(*APIError); !ok || e.Code != "empty_response" || content.Len() != 0 {
+						t.Fatalf("err=%v content=%q", err, content.String())
+					}
+					return
+				}
+				if err != nil || resp.Choices[0].Message.Content != "OK" || resp.Usage.CompletionTokens == 0 {
+					t.Fatalf("resp=%+v err=%v", resp, err)
+				}
+				if choice == "no-tools" && content.String() != "OK" {
+					t.Fatalf("content=%q", content.String())
+				}
+			})
+		}
+	}
+}
