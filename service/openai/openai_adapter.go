@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -69,48 +70,30 @@ func (a *AntigravityAdapter) CreateChatCompletion(req model.OpenAIChatCompletion
 	}
 
 	prompt := buildPromptFromRequest(req)
-	answer, status, err := a.geminiService.Ask(prompt, modelName)
+	tc := parseToolChoice(req.ToolChoice)
+	var answer string
+	var status *model.GeminiStatus
+	var err error
+	var toolCalls []model.OpenAIToolCall
+	var ok bool
+	if len(req.Tools) > 0 && tc.mode != "none" {
+		answer, status, toolCalls, err = a.clientToolResponse(context.Background(), prompt, modelName, req.Tools, tc)
+		ok = len(toolCalls) > 0
+	} else {
+		answer, status, err = a.geminiService.Ask(prompt, modelName)
+		if len(req.Tools) == 0 {
+			toolCalls, ok = parseToolCalls(answer)
+		}
+	}
 	if err != nil {
-		return model.OpenAIChatCompletionResponse{}, convertAntigravityError(err, status)
+		return model.OpenAIChatCompletionResponse{}, chatBackendError(err, status)
 	}
 	resolvedModel := modelName
 	if status != nil && strings.TrimSpace(status.Model) != "" {
 		resolvedModel = status.Model
 	}
-
 	now := time.Now().Unix()
 	promptTokens := estimateTokens(prompt)
-
-	tc := parseToolChoice(req.ToolChoice)
-	var toolCalls []model.OpenAIToolCall
-	var ok bool
-	if len(req.Tools) > 0 && tc.mode != "none" {
-		toolCalls, ok = parseToolCalls(answer)
-		valErr := validateToolResponse(answer, toolCalls, req.Tools, tc)
-		if valErr != nil {
-			// 1 corrective retry
-			retryPrompt := correctiveToolRetryPrompt(prompt, valErr)
-			retryAns, retryStat, retryErr := a.geminiService.Ask(retryPrompt, modelName)
-			if retryErr == nil && strings.TrimSpace(retryAns) != "" {
-				answer = retryAns
-				if retryStat != nil && strings.TrimSpace(retryStat.Model) != "" {
-					resolvedModel = retryStat.Model
-				}
-				toolCalls, ok = parseToolCalls(answer)
-				if !hasToolCallEnvelope(answer) || !ok {
-					return model.OpenAIChatCompletionResponse{}, invalidToolCallError(fmt.Errorf("corrective retry did not return usable tool_calls"))
-				}
-			}
-			if valErr := validateToolResponse(answer, toolCalls, req.Tools, tc); valErr != nil {
-				return model.OpenAIChatCompletionResponse{}, invalidToolCallError(valErr)
-			}
-		}
-	} else if len(req.Tools) > 0 && tc.mode == "none" {
-		ok = false
-		toolCalls = nil
-	} else {
-		toolCalls, ok = parseToolCalls(answer)
-	}
 
 	completionTokens := estimateTokens(answer)
 
@@ -286,23 +269,34 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 		modelName = "antigravity-default"
 	}
 	prompt := buildPromptFromRequest(req)
-	var answer strings.Builder
-	// Tool-call JSON cannot be sent as content deltas: VS Code renders it as text
-	// and never dispatches its client-side tool. Buffer every tools request, then
-	// classify final output before emitting a protocol-compliant SSE chunk.
-	streamText := len(req.Tools) == 0
-	status, err := streaming.Stream(ctx, prompt, modelName, func(event gemini_impl.StreamEvent) error {
-		if event.Delta == "" {
+	tc := parseToolChoice(req.ToolChoice)
+	var ansStr string
+	var status *model.GeminiStatus
+	var err error
+	var toolCalls []model.OpenAIToolCall
+	if len(req.Tools) > 0 && tc.mode != "none" {
+		ansStr, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc)
+		ok = len(toolCalls) > 0
+	} else {
+		var answer strings.Builder
+		status, err = streaming.Stream(ctx, prompt, modelName, func(event gemini_impl.StreamEvent) error {
+			if event.Delta == "" {
+				return nil
+			}
+			answer.WriteString(event.Delta)
+			if len(req.Tools) == 0 {
+				return emit(event.Delta)
+			}
 			return nil
+		})
+		ansStr = answer.String()
+		ok = false
+		if len(req.Tools) == 0 {
+			toolCalls, ok = parseToolCalls(ansStr)
 		}
-		answer.WriteString(event.Delta)
-		if streamText {
-			return emit(event.Delta)
-		}
-		return nil
-	})
+	}
 	if err != nil {
-		return model.OpenAIChatCompletionResponse{}, convertAntigravityError(err, status)
+		return model.OpenAIChatCompletionResponse{}, chatBackendError(err, status)
 	}
 	resolvedModel := modelName
 	if status != nil && strings.TrimSpace(status.Model) != "" {
@@ -310,44 +304,6 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 	}
 	now := time.Now().Unix()
 	promptTokens := estimateTokens(prompt)
-	tc := parseToolChoice(req.ToolChoice)
-	var toolCalls []model.OpenAIToolCall
-	ansStr := answer.String()
-	if len(req.Tools) > 0 && tc.mode != "none" {
-		var toolOk bool
-		toolCalls, toolOk = parseToolCalls(ansStr)
-		ok = toolOk
-		valErr := validateToolResponse(ansStr, toolCalls, req.Tools, tc)
-		if valErr != nil {
-			// 1 corrective retry
-			retryPrompt := correctiveToolRetryPrompt(prompt, valErr)
-			var retryAns strings.Builder
-			retryStat, retryErr := streaming.Stream(ctx, retryPrompt, modelName, func(event gemini_impl.StreamEvent) error {
-				if event.Delta != "" {
-					retryAns.WriteString(event.Delta)
-				}
-				return nil
-			})
-			if retryErr == nil && strings.TrimSpace(retryAns.String()) != "" {
-				ansStr = retryAns.String()
-				if retryStat != nil && strings.TrimSpace(retryStat.Model) != "" {
-					resolvedModel = retryStat.Model
-				}
-				toolCalls, ok = parseToolCalls(ansStr)
-				if !hasToolCallEnvelope(ansStr) || !ok {
-					return model.OpenAIChatCompletionResponse{}, invalidToolCallError(fmt.Errorf("corrective retry did not return usable tool_calls"))
-				}
-			}
-			if valErr := validateToolResponse(ansStr, toolCalls, req.Tools, tc); valErr != nil {
-				return model.OpenAIChatCompletionResponse{}, invalidToolCallError(valErr)
-			}
-		}
-	} else if len(req.Tools) > 0 && tc.mode == "none" {
-		ok = false
-		toolCalls = nil
-	} else {
-		toolCalls, ok = parseToolCalls(ansStr)
-	}
 
 	completionTokens := estimateTokens(ansStr)
 
@@ -522,10 +478,10 @@ func buildPromptFromRequest(req model.OpenAIChatCompletionRequest) string {
 		}
 
 		sys := "SYSTEM INSTRUCTION FOR TOOL CALLING:\n" +
-			"You are an AI assistant with access to client tools:\n" +
+			"You are a model serving an external API client, not a local coding agent. Only the client executes these tools:\n" +
 			string(toolsBytes) + "\n\n" +
 			"CRITICAL RULES:\n" +
-			"1. You MUST NOT attempt to execute tools or commands on your host system directly.\n" +
+			"1. Never use AGY built-in tools, run commands, inspect your local workspace, or delegate. Return client tool calls and wait for the client result.\n" +
 			"2. If you need to use a tool, respond ONLY with a JSON code block in this format:\n" +
 			"```json\n" +
 			"{\n" +
@@ -569,9 +525,75 @@ func buildPromptFromMessages(messages []model.OpenAIChatMessage) string {
 
 var toolCallRegex = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
 
-func correctiveToolRetryPrompt(prompt string, validationErr error) string {
-	return prompt + fmt.Sprintf("\n\n[CORRECTIVE RETRY]: Your previous output was rejected; no tool was executed. Fix this exact validation error: %v. Use only declared tool names and provide required arguments; do not force an unrelated tool or fabricate arguments. Output only a JSON envelope with tool_calls, with no prose. Do not execute tools directly or use host tools.", validationErr)
+var errNativeTool = errors.New("AGY attempted to use a native tool instead of returning a client tool call")
+
+// Both chat paths buffer output and reject native tool events before exposing it.
+func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, modelName string, tools []model.OpenAITool, tc toolChoiceConfig) (string, *model.GeminiStatus, []model.OpenAIToolCall, error) {
+	ask := func(question string) (string, *model.GeminiStatus, error) {
+		var stream func(context.Context, string, string, func(gemini_impl.StreamEvent) error) (*model.GeminiStatus, error)
+		if backend, ok := a.geminiService.(interface {
+			StreamClientTools(context.Context, string, string, func(gemini_impl.StreamEvent) error) (*model.GeminiStatus, error)
+		}); ok {
+			stream = backend.StreamClientTools
+		} else if backend, ok := a.geminiService.(interface {
+			Stream(context.Context, string, string, func(gemini_impl.StreamEvent) error) (*model.GeminiStatus, error)
+		}); ok {
+			stream = backend.Stream
+		} else {
+			return a.geminiService.Ask(question, modelName)
+		}
+		var answer strings.Builder
+		status, err := stream(ctx, question, modelName, func(event gemini_impl.StreamEvent) error {
+			if step, ok := event.RawEvent["step_update"].(map[string]interface{}); ok && step["step_type"] == "tool" {
+				return errNativeTool
+			}
+			answer.WriteString(event.Delta)
+			return nil
+		})
+		return answer.String(), status, err
+	}
+	question := prompt
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", nil, nil, err
+		}
+		answer, status, err := ask(question)
+		if err != nil && !errors.Is(err, errNativeTool) {
+			return "", status, nil, err
+		}
+		calls, ok := parseToolCalls(answer)
+		if err == nil {
+			err = validateToolResponse(answer, calls, tools, tc)
+			if err == nil && attempt > 0 && (!hasToolCallEnvelope(answer) || !ok) {
+				err = errors.New("corrective retry did not return usable tool_calls")
+			}
+		}
+		if err == nil {
+			return answer, status, calls, nil
+		}
+		if attempt == 1 {
+			return "", status, nil, invalidToolCallError(err)
+		}
+		question = correctiveToolRetryPrompt(prompt, err)
+	}
+	panic("unreachable")
 }
+
+func chatBackendError(err error, status *model.GeminiStatus) error {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr
+	}
+	return convertAntigravityError(err, status)
+}
+
+func correctiveToolRetryPrompt(prompt string, validationErr error) string {
+	return prompt + fmt.Sprintf("\n\n[CORRECTIVE RETRY]: Your previous output was rejected by the client. Fix this exact validation error: %v. You are the model, not the agent executing the task. Only the external client executes declared tools. Never inspect your local workspace, run commands, delegate, or use AGY built-in tools. Use only declared tool names and provide required arguments; do not force an unrelated tool or fabricate arguments. Output only a JSON envelope with tool_calls, with no prose. Wait for the client tool result.", validationErr)
+}
+
+// Detect an explicit tool_calls array key even amid prose or an incomplete
+// fence; never extract calls from mixed text. A bare mention is not enough.
+var embeddedToolEnvelope = regexp.MustCompile(`[,{]\s*"tool_calls"\s*:\s*\[`)
 
 func hasToolCallEnvelope(rawText string) bool {
 	target := strings.TrimSpace(rawText)
@@ -585,8 +607,8 @@ func hasToolCallEnvelope(rawText string) bool {
 }
 
 func validateToolResponse(raw string, calls []model.OpenAIToolCall, tools []model.OpenAITool, tc toolChoiceConfig) error {
-	if hasToolCallEnvelope(raw) && len(calls) == 0 {
-		return fmt.Errorf("tool_calls envelope contains no usable calls")
+	if len(calls) == 0 && (hasToolCallEnvelope(raw) || embeddedToolEnvelope.MatchString(raw)) {
+		return fmt.Errorf("tool_calls envelope is malformed, contains surrounding prose, or has no usable calls")
 	}
 	return validateToolCalls(calls, tools, tc)
 }

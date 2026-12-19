@@ -42,6 +42,18 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 // Stream runs agy in documented NDJSON mode. It bypasses result caching and
 // singleflight because a stream belongs to exactly one HTTP consumer.
 func (s *GeminiService) Stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error) (*model.GeminiStatus, error) {
+	return s.stream(ctx, question, modelName, emit, false)
+}
+
+// StreamClientTools keeps the OpenAI client-tool route sandboxed regardless of
+// native-agent permission settings. Native tool events are rejected by the adapter.
+func (s *GeminiService) StreamClientTools(ctx context.Context, question, modelName string, emit func(StreamEvent) error) (*model.GeminiStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, parseEnvSeconds("ANTIGRAVITY_CLI_TIMEOUT_SECONDS", 300))
+	defer cancel()
+	return s.stream(ctx, question, modelName, emit, true)
+}
+
+func (s *GeminiService) stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error, clientTools bool) (*model.GeminiStatus, error) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return nil, fmt.Errorf("question is required")
@@ -68,10 +80,10 @@ func (s *GeminiService) Stream(ctx context.Context, question, modelName string, 
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
 	}
-	if parseEnvBool("ANTIGRAVITY_SKIP_PERMISSIONS", false) {
+	if !clientTools && parseEnvBool("ANTIGRAVITY_SKIP_PERMISSIONS", false) {
 		args = append(args, "--dangerously-skip-permissions")
 	}
-	if parseEnvBool("ANTIGRAVITY_SANDBOX", true) {
+	if clientTools || parseEnvBool("ANTIGRAVITY_SANDBOX", true) {
 		args = append(args, "--sandbox")
 	}
 	cli := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))

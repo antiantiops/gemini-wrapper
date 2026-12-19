@@ -446,7 +446,8 @@ The wrapper invokes the Antigravity CLI in headless mode. These environment vari
 - `ANTIGRAVITY_SKIP_PERMISSIONS` (default `false`) — when truthy, passes `--dangerously-skip-permissions` so tool-permission prompts are auto-approved (avoids blocking on stdin). Security sensitive: only enable for trusted, headless use.
 
 > Notes:
-> - Native sessions and OpenAI streaming require `agy 1.1.8+`, which supports `--input-format stream-json --output-format stream-json`.
+> - Native sessions, OpenAI streaming, and OpenAI chat requests with enabled client tools require `agy 1.1.8+`, which supports `--input-format stream-json --output-format stream-json`.
+> - OpenAI chat requests with enabled client tools buffer NDJSON in both streaming and non-streaming mode, force sandbox mode without permission auto-approval, and retry once if AGY emits a native tool step or an invalid/mixed tool-call envelope. Only validated client tool calls are returned. This route bypasses the legacy Ask cache/model fallback; aborting a native tool event cannot undo prior side effects. Native sessions retain their existing tool policy.
 > - The wrapper calls `agy --prompt "<question>"` and adds `--model "<resolved name>"` only when a recognized model/alias is supplied.
 
 ---

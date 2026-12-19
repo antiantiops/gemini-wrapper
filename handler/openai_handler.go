@@ -122,6 +122,8 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		errPayload := map[string]interface{}{"error": map[string]interface{}{"message": err.Error(), "type": "server_error", "code": "stream_error"}}
 		if apiErr, ok := err.(*openai.APIError); ok {
 			errPayload["error"].(map[string]interface{})["message"] = apiErr.Message
+			errPayload["error"].(map[string]interface{})["code"] = apiErr.Code
+			errPayload["error"].(map[string]interface{})["type"] = apiErr.Type
 		}
 		errBody, _ := json.Marshal(errPayload)
 		fmt.Fprintf(r, "data: %s\n\n", errBody)

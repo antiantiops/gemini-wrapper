@@ -3,6 +3,9 @@ package openai
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -268,6 +271,11 @@ func (f *toolRetryService) Stream(_ context.Context, prompt, modelName string, e
 	if err != nil {
 		return nil, err
 	}
+	if answer == "native-tool-event" {
+		return nil, emit(gemini_impl.StreamEvent{Type: "step_update", RawEvent: map[string]interface{}{
+			"step_update": map[string]interface{}{"step_type": "tool", "state": "ACTIVE", "tool_name": "run_cmd"},
+		}})
+	}
 	return nil, emit(gemini_impl.StreamEvent{Delta: answer})
 }
 
@@ -281,12 +289,20 @@ func TestAutoToolResponseRetry(t *testing.T) {
 			want    string
 		}{
 			{"retry", []string{invalid, valid}, "tool_calls"},
+			{"mixed prose", []string{"Workspace unavailable. Client should take over.\n" + valid, valid}, "tool_calls"},
+			{"mixed reordered", []string{"progress\n" + `{"note":"running","tool_calls":[{"name":"read_file","arguments":{}}]}`, valid}, "tool_calls"},
+			{"mixed fenced", []string{"```json\n" + valid + "\n```\nI will continue.", valid}, "tool_calls"},
+			{"mixed reject", []string{"progress\n" + valid, "progress\n" + valid}, "error"},
+			{"native retry", []string{"native-tool-event", valid}, "tool_calls"},
+			{"native reject", []string{"native-tool-event", "native-tool-event"}, "error"},
+			{"native then prose", []string{"native-tool-event", "ordinary prose"}, "error"},
+			{"ordinary mention", []string{"The tool_calls field contains calls."}, "stop"},
 			{"reject", []string{invalid, invalid}, "error"},
 			{"retry prose", []string{invalid, "ordinary prose"}, "error"},
 			{"empty", []string{`{"tool_calls":[]}`, invalid}, "error"},
 			{"prose", []string{"ordinary prose"}, "stop"},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
+			t.Run(fmt.Sprintf("stream=%t/%s", stream, tc.name), func(t *testing.T) {
 				svc := &toolRetryService{answers: tc.answers}
 				a := NewGeminiAdapter(svc)
 				req := model.OpenAIChatCompletionRequest{Messages: []model.OpenAIChatMessage{{Role: "user", Content: "test"}}, Tools: []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file"}}}}
@@ -307,6 +323,75 @@ func TestAutoToolResponseRetry(t *testing.T) {
 					return
 				}
 				if err != nil || len(resp.Choices) != 1 || resp.Choices[0].FinishReason != tc.want {
+					t.Fatalf("unexpected response: %#v, %v", resp, err)
+				}
+				if tc.want == "tool_calls" && (resp.Choices[0].Message.Content != nil || len(resp.Choices[0].Message.ToolCalls) != 1 || resp.Choices[0].Message.ToolCalls[0].Function.Name != "read_file") {
+					t.Fatalf("not a client tool call: %#v", resp.Choices[0])
+				}
+			})
+		}
+	}
+}
+
+// Exercise the real backend's NDJSON transport without executing any client tool.
+func TestClientToolGuardWithFakeCLI(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		for _, rejectRetry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/reject=%t", streaming, rejectRetry), func(t *testing.T) {
+				dir := t.TempDir()
+				cli := filepath.Join(dir, "agy")
+				count := filepath.Join(dir, "calls")
+				script := `#!/bin/sh
+set -eu
+printf 'call\n' >> "$FAKE_COUNT"
+case " $* " in *' --sandbox '*) ;; *) exit 10;; esac
+case " $* " in *' --dangerously-skip-permissions '*) exit 11;; esac
+case " $* " in *' --output-format stream-json '*) ;; *) exit 12;; esac
+case "$2" in
+  *'[CORRECTIVE RETRY]'*)
+    case "$2" in *'Only the external client executes declared tools'*) ;; *) exit 13;; esac
+    if [ "$FAKE_REJECT_RETRY" = false ]; then
+      printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"{\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{}}]}"}}'
+      exit 0
+    fi
+    ;;
+esac
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"local workspace missing"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_cmd"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"must not leak"}}'
+`
+				if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("ANTIGRAVITY_CLI_COMMAND", cli)
+				t.Setenv("ANTIGRAVITY_WORKDIR", dir)
+				t.Setenv("ANTIGRAVITY_HOME", dir)
+				t.Setenv("ANTIGRAVITY_CONFIG_DIR", dir)
+				// Even unsafe native-route settings must not apply to this route.
+				t.Setenv("ANTIGRAVITY_SKIP_PERMISSIONS", "true")
+				t.Setenv("ANTIGRAVITY_SANDBOX", "false")
+				t.Setenv("FAKE_COUNT", count)
+				t.Setenv("FAKE_REJECT_RETRY", fmt.Sprint(rejectRetry))
+				a := NewGeminiAdapter(&gemini_impl.GeminiService{})
+				req := model.OpenAIChatCompletionRequest{Messages: []model.OpenAIChatMessage{{Role: "user", Content: "read a file using the client"}}, Tools: []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file"}}}}
+				var resp model.OpenAIChatCompletionResponse
+				var err error
+				if streaming {
+					resp, err = a.StreamChatCompletion(context.Background(), req, func(delta string) error { t.Fatalf("unexpected delta: %s", delta); return nil })
+				} else {
+					resp, err = a.CreateChatCompletion(req)
+				}
+				calls, readErr := os.ReadFile(count)
+				if readErr != nil || string(calls) != "call\ncall\n" {
+					t.Fatalf("expected exactly two CLI calls: %q, %v", calls, readErr)
+				}
+				if rejectRetry {
+					if apiErr, ok := err.(*APIError); !ok || apiErr.Code != "invalid_tool_call" {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return
+				}
+				if err != nil || len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "tool_calls" || resp.Choices[0].Message.Content != nil {
 					t.Fatalf("unexpected response: %#v, %v", resp, err)
 				}
 			})
