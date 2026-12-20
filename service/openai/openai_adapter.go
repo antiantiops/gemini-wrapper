@@ -505,7 +505,7 @@ func buildPromptFromRequest(req model.OpenAIChatCompletionRequest) string {
 			string(toolsBytes) + "\n\n" +
 			"CRITICAL RULES:\n" +
 			"1. Never use AGY built-in tools, run commands, inspect your local workspace, or delegate. Return client tool calls and wait for the client result.\n" +
-			"2. If you need to use a tool, respond ONLY with a JSON code block in this format:\n" +
+			"2. If you need to use a tool, respond ONLY with a JSON code block in this format. Use a JSON object for arguments, never a JSON-encoded string.\n" +
 			"```json\n" +
 			"{\n" +
 			"  \"tool_calls\": [\n" +
@@ -514,7 +514,7 @@ func buildPromptFromRequest(req model.OpenAIChatCompletionRequest) string {
 			"      \"type\": \"function\",\n" +
 			"      \"function\": {\n" +
 			"        \"name\": \"<tool_name>\",\n" +
-			"        \"arguments\": \"{\\\"param\\\": \\\"value\\\"}\"\n" +
+			"        \"arguments\": {\"param\": \"value\"}\n" +
 			"      }\n" +
 			"    }\n" +
 			"  ]\n" +
@@ -639,7 +639,7 @@ func chatBackendError(err error, status *model.GeminiStatus) error {
 }
 
 func correctiveToolRetryPrompt(prompt string, validationErr error) string {
-	return prompt + fmt.Sprintf("\n\n[CORRECTIVE RETRY]: Your previous output was rejected by the client. Fix this exact validation error: %v. You are the model, not the agent executing the task. Only the external client executes declared tools. Never inspect your local workspace, run commands, delegate, or use AGY built-in tools. Use only declared tool names and provide required arguments; do not force an unrelated tool or fabricate arguments. Output only a JSON envelope with tool_calls, with no prose. Wait for the client tool result.", validationErr)
+	return prompt + fmt.Sprintf("\n\n[CORRECTIVE RETRY]: Your previous output was rejected by the client. Fix this exact validation error: %v. You are the model, not the agent executing the task. Only the external client executes declared tools. Never inspect your local workspace, run commands, delegate, or use AGY built-in tools. Use only declared tool names and provide required arguments; do not force an unrelated tool or fabricate arguments. Use a JSON object for arguments, never a JSON-encoded string. Output only a JSON envelope with tool_calls, with no prose. Wait for the client tool result.", validationErr)
 }
 
 // Detect an explicit tool_calls array key even amid prose or an incomplete
