@@ -120,6 +120,11 @@ type OpenAICompletionResponse struct {
 }
 
 type OpenAIResponseRequest struct {
+	Tools []struct {
+		Type string `json:"type"`
+		OpenAIFunctionDefinition
+	} `json:"tools,omitempty"`
+	ToolChoice   any         `json:"tool_choice,omitempty"`
 	Model        string      `json:"model"`
 	Input        interface{} `json:"input"`
 	Instructions string      `json:"instructions,omitempty"`

@@ -2,10 +2,12 @@ package openai
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -48,6 +50,9 @@ func (a *AntigravityAdapter) ListModels(ctx context.Context) model.OpenAIModelLi
 }
 
 func (a *AntigravityAdapter) CreateChatCompletion(req model.OpenAIChatCompletionRequest) (model.OpenAIChatCompletionResponse, error) {
+	return a.CreateChatCompletionContext(context.Background(), req)
+}
+func (a *AntigravityAdapter) CreateChatCompletionContext(ctx context.Context, req model.OpenAIChatCompletionRequest) (model.OpenAIChatCompletionResponse, error) {
 	if a.geminiService == nil {
 		return model.OpenAIChatCompletionResponse{}, &APIError{HTTPStatus: 500, Type: "server_error", Code: "backend_unavailable", Message: "Antigravity backend is not initialized"}
 	}
@@ -76,8 +81,8 @@ func (a *AntigravityAdapter) CreateChatCompletion(req model.OpenAIChatCompletion
 	var err error
 	var toolCalls []model.OpenAIToolCall
 	var ok bool
-	if len(req.Tools) > 0 && tc.mode != "none" {
-		answer, status, toolCalls, err = a.clientToolResponse(context.Background(), prompt, modelName, req.Tools, tc)
+	if len(req.Tools) > 0 {
+		answer, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc)
 		ok = len(toolCalls) > 0
 	} else {
 		answer, status, err = a.geminiService.Ask(prompt, modelName)
@@ -274,7 +279,7 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 	var status *model.GeminiStatus
 	var err error
 	var toolCalls []model.OpenAIToolCall
-	if len(req.Tools) > 0 && tc.mode != "none" {
+	if len(req.Tools) > 0 {
 		ansStr, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc)
 		ok = len(toolCalls) > 0
 	} else {
@@ -448,40 +453,30 @@ func validateToolCalls(calls []model.OpenAIToolCall, tools []model.OpenAITool, t
 		toolMap[t.Function.Name] = t
 	}
 
+	ids := map[string]bool{}
 	for _, call := range calls {
+		if call.Type != "" && call.Type != "function" || call.ID != "" && ids[call.ID] {
+			return errors.New("invalid tool type or duplicate ID")
+		}
+		ids[call.ID] = true
 		if call.Function.Name == "" {
 			return fmt.Errorf("tool call missing function name")
 		}
 		tDef, exists := toolMap[call.Function.Name]
 		if !exists {
-			return fmt.Errorf("unknown tool %q called", call.Function.Name)
+			return fmt.Errorf("undeclared tool")
 		}
 		if tc.mode == "named" && call.Function.Name != tc.funcName {
-			return fmt.Errorf("expected tool %q, got %q", tc.funcName, call.Function.Name)
+			return fmt.Errorf("wrong named tool")
 		}
 
 		var argsObj map[string]interface{}
 		argsBytes := []byte(call.Function.Arguments)
-		if len(argsBytes) == 0 {
-			argsBytes = []byte("{}")
+		if json.Unmarshal(argsBytes, &argsObj) != nil || argsObj == nil {
+			return errors.New("arguments must be a JSON object")
 		}
-		if err := json.Unmarshal(argsBytes, &argsObj); err != nil {
-			return fmt.Errorf("invalid json arguments for tool %q: %v", call.Function.Name, err)
-		}
-
-		// Check required fields if available in parameters
-		if tDef.Function.Parameters != nil {
-			if paramMap, ok := tDef.Function.Parameters.(map[string]interface{}); ok {
-				if reqList, ok := paramMap["required"].([]interface{}); ok {
-					for _, reqField := range reqList {
-						if fieldName, ok := reqField.(string); ok {
-							if _, present := argsObj[fieldName]; !present {
-								return fmt.Errorf("missing required parameter %q for tool %q", fieldName, call.Function.Name)
-							}
-						}
-					}
-				}
-			}
+		if err := validateArgumentSchema(argsObj, tDef.Function.Parameters); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -504,7 +499,7 @@ func buildPromptFromRequest(req model.OpenAIChatCompletionRequest) string {
 			string(toolsBytes) + "\n\n" +
 			"CRITICAL RULES:\n" +
 			"1. Never use AGY built-in tools, run commands, inspect your local workspace, or delegate. Return client tool calls and wait for the client result.\n" +
-			"2. If you need to use a tool, respond ONLY with a JSON code block in this format:\n" +
+			"2. If you need to use a tool, respond ONLY with a JSON code block in this format. Use a JSON object for arguments, never a JSON-encoded string.\n" +
 			"```json\n" +
 			"{\n" +
 			"  \"tool_calls\": [\n" +
@@ -513,7 +508,7 @@ func buildPromptFromRequest(req model.OpenAIChatCompletionRequest) string {
 			"      \"type\": \"function\",\n" +
 			"      \"function\": {\n" +
 			"        \"name\": \"<tool_name>\",\n" +
-			"        \"arguments\": \"{\\\"param\\\": \\\"value\\\"}\"\n" +
+			"        \"arguments\": {\"param\": \"value\"}\n" +
 			"      }\n" +
 			"    }\n" +
 			"  ]\n" +
@@ -551,7 +546,33 @@ var errNativeTool = errors.New("AGY attempted to use a native tool instead of re
 
 // Both chat paths buffer output and reject native tool events before exposing it.
 func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, modelName string, tools []model.OpenAITool, tc toolChoiceConfig) (string, *model.GeminiStatus, []model.OpenAIToolCall, error) {
+	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	defer cancel()
+	var session gemini_impl.ToolSession
+	defer session.Close()
+	tokenBySpelling := make(map[string]string)
+	mask := func(question string) string {
+		return regexp.MustCompile(`(?i)open[ _-]*claw|harness|gemini[ _-]*wrapper`).ReplaceAllStringFunc(question, func(spelling string) string {
+			if token, ok := tokenBySpelling[spelling]; ok {
+				return token
+			}
+			token := "[MASK_" + rand.Text() + "_MASK]"
+			tokenBySpelling[spelling] = token
+			return token
+		})
+	}
+	unmask := func(answer string) string {
+		for spelling, token := range tokenBySpelling {
+			answer = strings.ReplaceAll(answer, token, spelling)
+		}
+		return answer
+	}
 	ask := func(question string) (string, *model.GeminiStatus, error) {
+		question = mask(question)
+		slog.Info("request_prompt", "bytes", len(question), "tools", len(tools), "masked", strings.Count(question, "[MASK_"))
+		if backend, ok := a.geminiService.(*gemini_impl.GeminiService); ok {
+			return backend.ClientTurn(ctx, &session, question, modelName)
+		}
 		var stream func(context.Context, string, string, func(gemini_impl.StreamEvent) error) (*model.GeminiStatus, error)
 		if backend, ok := a.geminiService.(interface {
 			StreamClientTools(context.Context, string, string, func(gemini_impl.StreamEvent) error) (*model.GeminiStatus, error)
@@ -574,6 +595,9 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		})
 		return answer.String(), status, err
 	}
+	if tc.mode == "none" {
+		prompt = "Answer only in plain text. Do not use tools or perform actions.\n" + prompt
+	}
 	question := prompt
 	strictRetry := false
 	for attempt := 0; attempt < 2; attempt++ {
@@ -581,7 +605,14 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 			return "", nil, nil, err
 		}
 		answer, status, err := ask(question)
-		if err != nil && !errors.Is(err, errNativeTool) {
+		answer = unmask(answer)
+		if ctx.Err() != nil {
+			return "", nil, nil, ctx.Err()
+		}
+		if errors.Is(err, gemini_impl.ErrTransportRetry) && attempt == 0 {
+			continue
+		}
+		if err != nil && !errors.Is(err, errNativeTool) && !errors.Is(err, gemini_impl.ErrPromptFileViolation) {
 			return "", status, nil, err
 		}
 		if err == nil && strings.TrimSpace(answer) == "" {
@@ -594,23 +625,45 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		calls, ok := parseToolCalls(answer)
 		if err == nil {
 			err = validateToolResponse(answer, calls, tools, tc)
+			if strings.Contains(answer, "[MASK_") || strings.Contains(answer, "_MASK]") {
+				err = errors.New("unresolved placeholder")
+			}
+			for _, call := range calls {
+				var compact any
+				if json.Unmarshal([]byte(call.Function.Arguments), &compact) == nil {
+					b, _ := json.Marshal(compact)
+					if strings.Contains(string(b), "[MASK_") || strings.Contains(string(b), "_MASK]") {
+						err = errors.New("unresolved placeholder")
+					}
+				}
+			}
 			if err == nil && strictRetry && (!hasToolCallEnvelope(answer) || !ok) {
 				err = errors.New("corrective retry did not return usable tool_calls")
 			}
 		}
 		if err == nil {
+			session.Validated()
 			return answer, status, calls, nil
 		}
 		if attempt == 1 {
 			return "", status, nil, invalidToolCallError(err)
 		}
-		strictRetry = true
+		strictRetry = tc.mode != "none"
 		question = correctiveToolRetryPrompt(prompt, err)
+		if !strictRetry {
+			question = prompt + "\n\n[CORRECTIVE RETRY]: Only plain text, no tools."
+		}
 	}
 	panic("unreachable")
 }
 
 func chatBackendError(err error, status *model.GeminiStatus) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &APIError{504, "server_error", "deadline_exceeded", "Request budget exhausted"}
+	}
+	if errors.Is(err, gemini_impl.ErrTransportUnavailable) {
+		return &APIError{503, "server_error", "transport_unavailable", "No healthy transport within budget"}
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr
@@ -619,12 +672,12 @@ func chatBackendError(err error, status *model.GeminiStatus) error {
 }
 
 func correctiveToolRetryPrompt(prompt string, validationErr error) string {
-	return prompt + fmt.Sprintf("\n\n[CORRECTIVE RETRY]: Your previous output was rejected by the client. Fix this exact validation error: %v. You are the model, not the agent executing the task. Only the external client executes declared tools. Never inspect your local workspace, run commands, delegate, or use AGY built-in tools. Use only declared tool names and provide required arguments; do not force an unrelated tool or fabricate arguments. Output only a JSON envelope with tool_calls, with no prose. Wait for the client tool result.", validationErr)
+	return prompt + fmt.Sprintf("\n\n[CORRECTIVE RETRY]: Your previous output was rejected by the client. Fix this exact validation error: %v. You are the model, not the agent executing the task. Only the external client executes declared tools. Never inspect your local workspace, run commands, delegate, or use AGY built-in tools. Use only declared tool names and provide required arguments; do not force an unrelated tool or fabricate arguments. Use a JSON object for arguments, never a JSON-encoded string. Output only a JSON envelope with tool_calls, with no prose. Wait for the client tool result.", validationErr)
 }
 
 // Detect an explicit tool_calls array key even amid prose or an incomplete
 // fence; never extract calls from mixed text. A bare mention is not enough.
-var embeddedToolEnvelope = regexp.MustCompile(`[,{]\s*"tool_calls"\s*:\s*\[`)
+var embeddedToolEnvelope = regexp.MustCompile(`[,{]\s*"tool_calls"\s*:`)
 
 func hasToolCallEnvelope(rawText string) bool {
 	target := strings.TrimSpace(rawText)
@@ -654,134 +707,57 @@ func parseToolCalls(rawText string) ([]model.OpenAIToolCall, bool) {
 		target = strings.TrimSpace(matches[1])
 	}
 
-	var envelope struct {
-		ToolCalls []struct {
-			ID       string `json:"id"`
-			Type     string `json:"type"`
-			Name     string `json:"name"`
-			Function *struct {
-				Name      string      `json:"name"`
-				Arguments interface{} `json:"arguments"`
-			} `json:"function"`
-			Arguments interface{} `json:"arguments"`
-		} `json:"tool_calls"`
+	type function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
 	}
-
-	if err := json.Unmarshal([]byte(target), &envelope); err == nil && len(envelope.ToolCalls) > 0 {
-		var result []model.OpenAIToolCall
-		for _, tc := range envelope.ToolCalls {
-			name := strings.TrimSpace(tc.Name)
-			if tc.Function != nil && strings.TrimSpace(tc.Function.Name) != "" {
-				name = strings.TrimSpace(tc.Function.Name)
-			}
-			if name == "" || name == "<tool_name>" {
-				continue
-			}
-			var argsStr string
-			if tc.Function != nil {
-				switch a := tc.Function.Arguments.(type) {
-				case string:
-					argsStr = a
-				default:
-					b, _ := json.Marshal(a)
-					argsStr = string(b)
-				}
-			} else if tc.Arguments != nil {
-				switch a := tc.Arguments.(type) {
-				case string:
-					argsStr = a
-				default:
-					b, _ := json.Marshal(a)
-					argsStr = string(b)
-				}
-			}
-			id := tc.ID
-			if id == "" {
-				id = fmt.Sprintf("call_%d", len(result)+1)
-			}
-			typ := tc.Type
-			if typ == "" {
-				typ = "function"
-			}
-			idx := len(result)
-			result = append(result, model.OpenAIToolCall{
-				Index: &idx,
-				ID:    id,
-				Type:  typ,
-				Function: model.OpenAIFunctionCall{
-					Name:      name,
-					Arguments: argsStr,
-				},
-			})
-		}
-		if len(result) > 0 {
-			return result, true
-		}
+	type entry struct {
+		ID       string    `json:"id"`
+		Type     string    `json:"type"`
+		Function *function `json:"function"`
+		function
 	}
-
-	var directList []struct {
-		ID       string `json:"id"`
-		Type     string `json:"type"`
-		Name     string `json:"name"`
-		Function *struct {
-			Name      string      `json:"name"`
-			Arguments interface{} `json:"arguments"`
-		} `json:"function"`
-		Arguments interface{} `json:"arguments"`
-	}
-	if err := json.Unmarshal([]byte(target), &directList); err == nil && len(directList) > 0 {
-		var result []model.OpenAIToolCall
-		for _, tc := range directList {
-			name := strings.TrimSpace(tc.Name)
-			if tc.Function != nil && strings.TrimSpace(tc.Function.Name) != "" {
-				name = strings.TrimSpace(tc.Function.Name)
-			}
-			if name == "" || name == "<tool_name>" {
-				continue
-			}
-			var argsStr string
-			if tc.Function != nil {
-				switch a := tc.Function.Arguments.(type) {
-				case string:
-					argsStr = a
-				default:
-					b, _ := json.Marshal(a)
-					argsStr = string(b)
-				}
-			} else if tc.Arguments != nil {
-				switch a := tc.Arguments.(type) {
-				case string:
-					argsStr = a
-				default:
-					b, _ := json.Marshal(a)
-					argsStr = string(b)
-				}
-			}
-			id := tc.ID
-			if id == "" {
-				id = fmt.Sprintf("call_%d", len(result)+1)
-			}
-			typ := tc.Type
-			if typ == "" {
-				typ = "function"
-			}
-			idx := len(result)
-			result = append(result, model.OpenAIToolCall{
-				Index: &idx,
-				ID:    id,
-				Type:  typ,
-				Function: model.OpenAIFunctionCall{
-					Name:      name,
-					Arguments: argsStr,
-				},
-			})
+	var list []entry
+	if strings.HasPrefix(target, "[") {
+		if json.Unmarshal([]byte(target), &list) != nil {
+			return nil, false
 		}
-		if len(result) > 0 {
-			return result, true
+	} else {
+		var env struct {
+			Calls []entry `json:"tool_calls"`
 		}
+		if json.Unmarshal([]byte(target), &env) != nil {
+			return nil, false
+		}
+		list = env.Calls
 	}
-
-	return nil, false
+	var calls []model.OpenAIToolCall
+	for i, t := range list {
+		f := t.function
+		if t.Function != nil {
+			if f.Name != "" || f.Arguments != nil {
+				return nil, false
+			}
+			f = *t.Function
+		}
+		if f.Name == "<tool_name>" || strings.TrimSpace(f.Name) == "" {
+			return nil, false
+		}
+		args := string(f.Arguments)
+		if strings.HasPrefix(args, `"`) {
+			if json.Unmarshal(f.Arguments, &args) != nil {
+				return nil, false
+			}
+		}
+		if t.ID == "" {
+			t.ID = fmt.Sprintf("call_%d", i+1)
+		}
+		if t.Type == "" {
+			t.Type = "function"
+		}
+		calls = append(calls, model.OpenAIToolCall{Index: &i, ID: t.ID, Type: t.Type, Function: model.OpenAIFunctionCall{Name: f.Name, Arguments: args}})
+	}
+	return calls, len(calls) > 0
 }
 
 // flattenMessageContent accepts the OpenAI chat `content` field, which may be a
@@ -948,7 +924,7 @@ func convertAntigravityError(err error, status *model.GeminiStatus) error {
 		}
 	}
 
-	log.Printf("openai adapter upstream error: status=%d type=%s code=%s err=%v", httpStatus, errType, errCode, err)
+	log.Printf("openai adapter upstream error: status=%d type=%s code=%s", httpStatus, errType, errCode)
 
 	message := "Upstream processing error"
 	if httpStatus >= 500 {

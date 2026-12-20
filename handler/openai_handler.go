@@ -46,7 +46,7 @@ func (h *OpenAIHandler) CreateChatCompletion(c *echo.Context) error {
 	if req.Stream {
 		return h.streamChatCompletion(c, req)
 	}
-	resp, err := h.service.CreateChatCompletion(req)
+	resp, err := h.service.CreateChatCompletionContext(c.Request().Context(), req)
 	if err != nil {
 		return writeOpenAIError(c, err)
 	}
@@ -228,6 +228,9 @@ func (h *OpenAIHandler) CreateResponse(c *echo.Context) error {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 400, Type: "invalid_request_error", Code: "invalid_json", Message: "Invalid JSON body"})
 	}
 
+	if len(req.Tools) > 0 {
+		return h.toolResponse(c, req)
+	}
 	if req.Stream {
 		return h.streamResponse(c, req)
 	}
@@ -251,22 +254,7 @@ func (h *OpenAIHandler) streamResponse(c *echo.Context, req model.OpenAIResponse
 	r.Header().Set("Cache-Control", "no-cache")
 	r.Header().Set("Connection", "keep-alive")
 	r.WriteHeader(http.StatusOK)
-	sequenceNumber := 0
-	writeEvent := func(event string, payload interface{}) error {
-		sequenceNumber++
-		if eventPayload, ok := payload.(map[string]interface{}); ok {
-			eventPayload["sequence_number"] = sequenceNumber
-		}
-		body, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintf(r, "event: %s\ndata: %s\n\n", event, body); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
-	}
+	writeEvent := responseWriter(r, flusher)
 	responseID := fmt.Sprintf("resp-%d", time.Now().UnixNano())
 	itemID := fmt.Sprintf("msg-%d", time.Now().UnixNano())
 	response := map[string]interface{}{"id": responseID, "object": "response", "status": "in_progress", "model": req.Model}
@@ -349,4 +337,106 @@ func writeOpenAIError(c *echo.Context, err error) error {
 		Type:    "server_error",
 		Code:    "internal_error",
 	}})
+}
+
+func responseWriter(r http.ResponseWriter, flusher http.Flusher) func(string, any) error {
+	sequenceNumber := 0
+	return func(event string, payload interface{}) error {
+		sequenceNumber++
+		if eventPayload, ok := payload.(map[string]interface{}); ok {
+			eventPayload["sequence_number"] = sequenceNumber
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(r, "event: %s\ndata: %s\n\n", event, body); err != nil {
+			return err
+		}
+		flusher.Flush()
+		return nil
+	}
+}
+func (h *OpenAIHandler) toolResponse(c *echo.Context, req model.OpenAIResponseRequest) error {
+	chat, err := responseChat(req)
+	if err != nil {
+		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 400, Type: "invalid_request_error", Code: "invalid_tool_input", Message: "Invalid or unsupported function input"})
+	}
+	result, err := h.service.CreateChatCompletionContext(c.Request().Context(), chat)
+	if err != nil {
+		return writeOpenAIError(c, err)
+	}
+	if len(result.Choices) == 0 {
+		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "No validated choice"})
+	}
+	msg := result.Choices[0].Message
+	items := []map[string]any{}
+	id := "resp_" + result.ID
+	for i, call := range msg.ToolCalls {
+		items = append(items, map[string]any{"type": "function_call", "id": fmt.Sprintf("fc_%s_%d", result.ID, i), "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments, "status": "completed"})
+	}
+	if len(items) == 0 {
+		items = append(items, map[string]any{"id": "msg_" + result.ID, "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": msg.Content, "annotations": []any{}}}})
+	}
+	resp := map[string]any{"object": "response", "id": id, "model": result.Model, "created_at": result.Created, "status": "completed", "output": items, "usage": map[string]int{"input_tokens": result.Usage.PromptTokens, "output_tokens": result.Usage.CompletionTokens, "total_tokens": result.Usage.TotalTokens}}
+	if !req.Stream {
+		return c.JSON(200, resp)
+	}
+	r := c.Response()
+	flusher, ok := r.(http.Flusher)
+	if !ok {
+		return echo.ErrInternalServerError
+	}
+	r.Header().Set(echo.HeaderContentType, "text/event-stream")
+	r.Header().Set("Cache-Control", "no-cache")
+	send := responseWriter(r, flusher)
+	for _, event := range []string{"response.created", "response.in_progress"} {
+		if err := send(event, map[string]any{"type": event, "response": map[string]any{"id": id, "object": "response", "model": result.Model, "status": "in_progress", "output": []any{}}}); err != nil {
+			return err
+		}
+	}
+	for i, item := range items {
+		emit := func(event string, data map[string]any) error {
+			data["type"] = event
+			data["output_index"] = i
+			data["item_id"] = item["id"]
+			return send(event, data)
+		}
+		start := map[string]any{"id": item["id"], "type": item["type"], "status": "in_progress"}
+		if item["type"] == "function_call" {
+			start["name"] = item["name"]
+			start["call_id"] = item["call_id"]
+			start["arguments"] = ""
+		} else {
+			start["role"] = "assistant"
+			start["content"] = []any{}
+		}
+		if err := emit("response.output_item.added", map[string]any{"item": start}); err != nil {
+			return err
+		}
+		if item["type"] == "function_call" {
+			if err := emit("response.function_call_arguments.delta", map[string]any{"delta": item["arguments"]}); err != nil {
+				return err
+			}
+			if err := emit("response.function_call_arguments.done", map[string]any{"arguments": item["arguments"]}); err != nil {
+				return err
+			}
+		} else {
+			if err := emit("response.output_text.delta", map[string]any{"content_index": 0, "delta": msg.Content}); err != nil {
+				return err
+			}
+			if err := emit("response.output_text.done", map[string]any{"content_index": 0, "text": msg.Content}); err != nil {
+				return err
+			}
+		}
+		if err := emit("response.output_item.done", map[string]any{"item": item}); err != nil {
+			return err
+		}
+	}
+	if err := send("response.completed", map[string]any{"type": "response.completed", "response": resp}); err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(r, "data: [DONE]\n\n")
+	flusher.Flush()
+	return err
 }
