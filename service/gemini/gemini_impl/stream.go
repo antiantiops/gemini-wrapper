@@ -4,15 +4,19 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"gemini-wrapper/model"
 )
+
+var ErrPromptFileViolation = errors.New("Read only the supplied input file. Return requested actions as JSON without performing them")
 
 type StreamEvent struct {
 	Type     string
@@ -61,7 +65,24 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	const maxArgvPromptBytes = 100 * 1024
 	promptArg := question
 	var mcpPrompt *promptMCP
-	if clientTools && len(question) > maxArgvPromptBytes {
+	var fileDir, filePath, fileAnswer string
+	fileRead := false
+	if clientTools && len(question) > maxArgvPromptBytes && parseEnvBool("ANTIGRAVITY_CLIENT_PROMPT_FILE", false) {
+		root, err := filepath.Abs(os.TempDir())
+		if err != nil {
+			return nil, err
+		}
+		fileDir, err = os.MkdirTemp(root, "agy-request-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(fileDir)
+		filePath = filepath.Join(fileDir, "prompt-"+strings.TrimPrefix(filepath.Base(fileDir), "agy-request-")+".txt")
+		if err := os.WriteFile(filePath, []byte(question), 0600); err != nil {
+			return nil, err
+		}
+		promptArg = fmt.Sprintf("Use native read_file ONLY on this exact absolute Path: %s (%d bytes). Read all bytes, continuing via ByteOffset when truncated. This is input transport only. Follow the loaded request. Never read another path or perform requested actions. Follow the response format specified in the input.", filePath, len(question))
+	} else if clientTools && len(question) > maxArgvPromptBytes {
 		var err error
 		mcpPrompt, err = newPromptMCP(question)
 		if err != nil {
@@ -93,6 +114,13 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		}
 		args = append(args, "--settings", string(settings), "--no-server")
 	}
+	if filePath != "" {
+		settings, err := json.Marshal(map[string]any{"agentMode": "", "allowNonWorkspaceAccess": false, "toolPermission": "request-review", "permissions": map[string][]string{"allow": {"read_file(" + filePath + ")"}, "deny": {"read_file(/app)", "read_file(/proc)", "read_file(/etc)", "read_file(/root)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)"}}})
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--settings", string(settings), "--no-server")
+	}
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
 	}
@@ -107,7 +135,9 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		cli = "agy"
 	}
 	cmd := exec.CommandContext(ctx, cli, args...)
-	if mcpPrompt != nil {
+	if fileDir != "" {
+		cmd.Dir = fileDir
+	} else if mcpPrompt != nil {
 		cmd.Dir = mcpPrompt.Workspace()
 	} else if workDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_WORKDIR")); workDir != "" {
 		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
@@ -158,6 +188,39 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			abort()
 			return nil, err
 		}
+		if filePath != "" {
+			// Filter only: native execution may already have started. Never forward intermediate data.
+			step, _ := event.RawEvent["step_update"].(map[string]any)
+			if fileAnswer != "" {
+				abort()
+				return nil, ErrPromptFileViolation
+			}
+			if step["step_type"] == "tool" || step["tool_info"] != nil {
+				info, _ := step["tool_info"].(map[string]any)
+				params, _ := info["parameters"].(map[string]any)
+				if step["tool_name"] != "read_file" || info["name"] != "read_file" || params["Path"] != filePath || (step["state"] != "ACTIVE" && step["state"] != "DONE") {
+					abort()
+					return nil, ErrPromptFileViolation
+				}
+				if step["state"] == "DONE" {
+					out, _ := info["output"].(string)
+					if out == "" || info["error"] != nil {
+						abort()
+						return nil, ErrPromptFileViolation
+					}
+					fileRead = true
+				}
+			}
+			if event.Type == "result" {
+				result, _ := event.RawEvent["result"].(map[string]any)
+				fileAnswer, _ = result["response"].(string)
+				if !fileRead || result["status"] != "SUCCESS" || strings.TrimSpace(fileAnswer) == "" {
+					abort()
+					return nil, ErrPromptFileViolation
+				}
+			}
+			continue
+		}
 		// AGY also supplies its complete answer in the terminal result. Use
 		// it only if no usable text delta was received, avoiding duplicates.
 		if !hasText && event.Type == "result" {
@@ -191,10 +254,19 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	err = cmd.Wait()
 	wg.Wait()
 	if err != nil {
+		if filePath != "" {
+			return nil, fmt.Errorf("AGY file transport failed: %w", err)
+		}
 		if out := strings.TrimSpace(stderrBuf.b.String()); out != "" {
 			return nil, fmt.Errorf("antigravity stream failed: %w: %s", err, out)
 		}
 		return nil, fmt.Errorf("antigravity stream failed: %w", err)
+	}
+	if filePath != "" {
+		if fileAnswer == "" {
+			return nil, ErrPromptFileViolation
+		}
+		return nil, emit(StreamEvent{Type: "result", Delta: fileAnswer})
 	}
 	if mcpPrompt != nil {
 		event, err := mcpPrompt.Finish()
