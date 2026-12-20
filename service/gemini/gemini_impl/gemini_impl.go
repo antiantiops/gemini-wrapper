@@ -490,10 +490,9 @@ var modelAliases = map[string]string{
 	"gpt-oss":                 "GPT-OSS 120B (Medium)",
 }
 
-// resolveModelName maps a caller-supplied model name to an exact agy display
-// name. It returns (resolved, true) when the input matches a known model or
-// alias, and ("", false) for the empty/sentinel default (meaning: omit --model
-// and let agy use its session default).
+// resolveModelName normalizes known legacy aliases and display spellings to
+// canonical agy model names, trims and forwards all other names as-is (agy owns
+// availability), and returns ("", false) for the empty/sentinel default.
 func resolveModelName(modelName string) (string, bool) {
 	trimmed := strings.TrimSpace(modelName)
 	if trimmed == "" || trimmed == defaultModelSentinel {
@@ -512,17 +511,11 @@ func resolveModelName(modelName string) (string, bool) {
 		return canonical, true
 	}
 
-	// Unknown name: forward as-is so the user sees agy's own behaviour rather
-	// than us silently swallowing it. We still warn since agy may fall back.
-	fmt.Printf("Warning: unknown model %q; forwarding to agy as-is (it may fall back to its default)\n", trimmed)
 	return trimmed, true
 }
 
 func (s *GeminiService) askOnce(question string, modelName string) (string, *model.GeminiStatus, error) {
-	// Prepare the command arguments.
-	// Note: agy does not support an --output-format flag; --print/--prompt
-	// emits plain text, so we parse the output leniently (JSON if present,
-	// otherwise raw text).
+	// --print defaults to text; only unwrap legacy CLI envelopes.
 	//
 	// agy 1.1.x no longer reads the prompt from stdin when --print is given
 	// "-" as the argument (it treats "-" as a literal prompt). We therefore
@@ -663,8 +656,7 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 
 	response, ok := parseGeminiOutput(outputStr)
 	if !ok {
-		// No valid JSON found, return raw output
-		fmt.Printf("Warning: No valid JSON found in output\n")
+		// Plain text and model-generated JSON are both valid answers.
 		return strings.TrimSpace(outputStr), status, nil
 	}
 
@@ -704,37 +696,28 @@ func (s *GeminiService) AskWithEnv(question string, model string, _ map[string]s
 }
 
 func parseGeminiOutput(outputStr string) (GeminiResponse, bool) {
-	candidates := buildParseCandidates(outputStr)
-	attemptErrors := make([]string, 0, len(candidates))
-
-	for _, candidate := range candidates {
-		response, err := tryParseGeminiResponse(candidate.payload)
-		if err == nil {
+	// An envelope needs an opening brace, literal or JSON-escaped.
+	if !strings.Contains(outputStr, "{") && !strings.Contains(outputStr, `\u`) {
+		return GeminiResponse{}, false
+	}
+	for _, candidate := range buildParseCandidates(outputStr) {
+		if response, err := tryParseGeminiResponse(candidate); err == nil {
 			return response, true
 		}
-		attemptErrors = append(attemptErrors, fmt.Sprintf("%s: %v", candidate.name, err))
 	}
 
-	if len(attemptErrors) > 0 {
-		fmt.Printf("Warning: Failed to parse JSON response. attempts=%s\n", strings.Join(attemptErrors, " | "))
-	}
 	return GeminiResponse{}, false
 }
 
-type parseCandidate struct {
-	name    string
-	payload string
-}
-
-func buildParseCandidates(outputStr string) []parseCandidate {
+func buildParseCandidates(outputStr string) []string {
 	trimmed := strings.TrimSpace(outputStr)
 	if trimmed == "" {
 		return nil
 	}
 
-	candidates := make([]parseCandidate, 0, 3)
+	candidates := make([]string, 0, 3)
 	seen := map[string]struct{}{}
-	add := func(name, payload string) {
+	add := func(payload string) {
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
 			return
@@ -743,15 +726,15 @@ func buildParseCandidates(outputStr string) []parseCandidate {
 			return
 		}
 		seen[payload] = struct{}{}
-		candidates = append(candidates, parseCandidate{name: name, payload: payload})
+		candidates = append(candidates, payload)
 	}
 
-	add("full_output", trimmed)
+	add(trimmed)
 	if extracted, ok := extractLastJSONObject(trimmed); ok {
-		add("last_json_object", extracted)
+		add(extracted)
 	}
 	if fenced, ok := extractFencedJSON(trimmed); ok {
-		add("fenced_json", fenced)
+		add(fenced)
 	}
 
 	return candidates
