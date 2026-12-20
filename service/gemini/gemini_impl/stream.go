@@ -46,7 +46,7 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 // Stream runs agy in documented NDJSON mode. It bypasses result caching and
 // singleflight because a stream belongs to exactly one HTTP consumer.
 func (s *GeminiService) Stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error) (*model.GeminiStatus, error) {
-	return s.stream(ctx, question, modelName, emit, false)
+	return s.stream(ctx, question, modelName, emit, false, "")
 }
 
 // StreamClientTools keeps the OpenAI client-tool route sandboxed regardless of
@@ -54,12 +54,11 @@ func (s *GeminiService) Stream(ctx context.Context, question, modelName string, 
 func (s *GeminiService) StreamClientTools(ctx context.Context, question, modelName string, emit func(StreamEvent) error) (*model.GeminiStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, parseEnvSeconds("ANTIGRAVITY_CLI_TIMEOUT_SECONDS", 300))
 	defer cancel()
-	return s.stream(ctx, question, modelName, emit, true)
+	return s.stream(ctx, question, modelName, emit, true, "")
 }
 
-func (s *GeminiService) stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error, clientTools bool) (*model.GeminiStatus, error) {
-	question = strings.TrimSpace(question)
-	if question == "" {
+func (s *GeminiService) stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error, clientTools bool, route string) (*model.GeminiStatus, error) {
+	if strings.TrimSpace(question) == "" {
 		return nil, fmt.Errorf("question is required")
 	}
 	const maxArgvPromptBytes = 100 * 1024
@@ -67,7 +66,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	var mcpPrompt *promptMCP
 	var fileDir, filePath, fileAnswer string
 	fileRead := false
-	if clientTools && len(question) > maxArgvPromptBytes && parseEnvBool("ANTIGRAVITY_CLIENT_PROMPT_FILE", false) {
+	if route == "" && clientTools && len(question) > maxArgvPromptBytes && len(question) <= 128*1024 {
 		root, err := filepath.Abs(os.TempDir())
 		if err != nil {
 			return nil, err
@@ -82,7 +81,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			return nil, err
 		}
 		promptArg = fmt.Sprintf("Use native read_file ONLY on this exact absolute Path: %s (%d bytes). Read all bytes, continuing via ByteOffset when truncated. This is input transport only. Follow the loaded request. Never read another path or perform requested actions. Follow the response format specified in the input.", filePath, len(question))
-	} else if clientTools && len(question) > maxArgvPromptBytes {
+	} else if route == "mcp" || clientTools && len(question) > maxArgvPromptBytes {
 		var err error
 		mcpPrompt, err = newPromptMCP(question)
 		if err != nil {
@@ -114,12 +113,8 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		}
 		args = append(args, "--settings", string(settings), "--no-server")
 	}
-	if filePath != "" {
-		settings, err := json.Marshal(map[string]any{"agentMode": "", "allowNonWorkspaceAccess": false, "toolPermission": "request-review", "permissions": map[string][]string{"allow": {"read_file(" + filePath + ")"}, "deny": {"read_file(/app)", "read_file(/proc)", "read_file(/etc)", "read_file(/root)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)"}}})
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "--settings", string(settings), "--no-server")
+	if clientTools && mcpPrompt == nil {
+		args = append(args, "--settings", clientSettings(filePath), "--no-server")
 	}
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
@@ -139,20 +134,22 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		cmd.Dir = fileDir
 	} else if mcpPrompt != nil {
 		cmd.Dir = mcpPrompt.Workspace()
+	} else if clientTools {
+		dir, e := os.MkdirTemp("", "agy-request-")
+		if e != nil {
+			return nil, e
+		}
+		defer os.RemoveAll(dir)
+		cmd.Dir = dir
 	} else if workDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_WORKDIR")); workDir != "" {
 		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
 			cmd.Dir = workDir
 		}
 	}
-	home := strings.TrimSpace(os.Getenv("ANTIGRAVITY_HOME"))
-	if home == "" {
-		home = "/app"
+	cmd.Env = streamEnv()
+	if clientTools {
+		privateProcess(cmd)
 	}
-	config := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONFIG_DIR"))
-	if config == "" {
-		config = "/app/.gemini"
-	}
-	cmd.Env = append(os.Environ(), "HOME="+home, "ANTIGRAVITY_CONFIG_DIR="+config, "XDG_CONFIG_HOME="+home)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -176,7 +173,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	scanner.Buffer(make([]byte, 64*1024), maxStreamRecordSize)
 	abort := func() {
 		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+			_ = cmd.Cancel()
 		}
 		_ = cmd.Wait()
 		wg.Wait()
@@ -187,6 +184,13 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		if err != nil {
 			abort()
 			return nil, err
+		}
+		if clientTools && event.Type == "result" {
+			r, _ := event.RawEvent["result"].(map[string]any)
+			if r["status"] == "ERROR" {
+				abort()
+				return nil, errUpstream
+			}
 		}
 		if filePath != "" {
 			// Filter only: native execution may already have started. Never forward intermediate data.
@@ -257,6 +261,9 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		if filePath != "" {
 			return nil, fmt.Errorf("AGY file transport failed: %w", err)
 		}
+		if clientTools {
+			return nil, errUpstream
+		}
 		if out := strings.TrimSpace(stderrBuf.b.String()); out != "" {
 			return nil, fmt.Errorf("antigravity stream failed: %w: %s", err, out)
 		}
@@ -298,4 +305,24 @@ func parseAgyStreamEvent(line []byte) (StreamEvent, error) {
 		}
 	}
 	return event, nil
+}
+
+func streamEnv() []string {
+	home := strings.TrimSpace(os.Getenv("ANTIGRAVITY_HOME"))
+	if home == "" {
+		home = "/app"
+	}
+	config := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONFIG_DIR"))
+	if config == "" {
+		config = "/app/.gemini"
+	}
+	return append(os.Environ(), "HOME="+home, "ANTIGRAVITY_CONFIG_DIR="+config, "XDG_CONFIG_HOME="+home)
+}
+func clientSettings(filePath string) string {
+	settings := map[string]any{"agentMode": "", "allowNonWorkspaceAccess": false, "toolPermission": "request-review", "permissions": map[string][]string{"allow": {"read_file(" + filePath + ")"}, "deny": {"read_file(/app)", "read_file(/proc)", "read_file(/etc)", "read_file(/root)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)"}}}
+	if filePath == "" {
+		settings["permissions"] = map[string][]string{"deny": {"read_file(*)", "command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)"}}
+	}
+	b, _ := json.Marshal(settings)
+	return string(b)
 }
