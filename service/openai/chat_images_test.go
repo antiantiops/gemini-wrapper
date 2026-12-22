@@ -125,3 +125,52 @@ func TestPrepareChatAttachmentsInvalidAudioCleansTemp(t *testing.T) {
 		t.Fatalf("temporary files leaked: %v, %v", files, e)
 	}
 }
+
+func TestPrepareChatAttachmentsInjectsImageInstructionOnce(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var data bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	if err := png.Encode(&data, img); err != nil {
+		t.Fatal(err)
+	}
+	uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data.Bytes())
+	imgPart := map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": uri}}
+	textPart := map[string]interface{}{"type": "text", "text": "describe"}
+	req := model.OpenAIChatCompletionRequest{
+		Messages: []model.OpenAIChatMessage{
+			{Role: "system", Content: "keep system"},
+			{Role: "user", Content: []interface{}{textPart, imgPart}},
+			{Role: "user", Content: []interface{}{imgPart}},
+		},
+	}
+	prepared, cleanup, err := PrepareChatAttachments(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if prepared.Messages[0].Role != "system" || prepared.Messages[0].Content != "keep system" {
+		t.Fatalf("system message mutated: %+v", prepared.Messages[0])
+	}
+	first := prepared.Messages[1].Content.([]interface{})
+	if prepared.Messages[1].Role != "user" || len(first) != 3 {
+		t.Fatalf("first image message=%+v", prepared.Messages[1])
+	}
+	if first[0].(map[string]interface{})["text"] != "describe" {
+		t.Fatalf("existing text part mutated: %+v", first[0])
+	}
+	if !strings.HasPrefix(first[1].(map[string]interface{})["text"].(string), "@") {
+		t.Fatalf("expected @path ref, got: %+v", first[1])
+	}
+	if first[2].(map[string]interface{})["type"] != "text" || first[2].(map[string]interface{})["text"] != chatImageInstruction {
+		t.Fatalf("missing image instruction part: %+v", first[2])
+	}
+	second := prepared.Messages[2].Content.([]interface{})
+	if prepared.Messages[2].Role != "user" || len(second) != 1 {
+		t.Fatalf("second image message should not duplicate instruction: %+v", prepared.Messages[2])
+	}
+	if orig := req.Messages[1].Content.([]interface{}); len(orig) != 2 || orig[1].(map[string]interface{})["type"] != "image_url" {
+		t.Fatalf("original message mutated: %+v", orig)
+	}
+}

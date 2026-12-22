@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	maxChatImages     = 8
-	maxChatAudio      = 4
-	maxChatAudioBytes = 24 << 20
-	maxImageBytes     = 16 << 20
-	maxImageSide      = 8192
+	maxChatImages        = 8
+	maxChatAudio         = 4
+	maxChatAudioBytes    = 24 << 20
+	maxImageBytes        = 16 << 20
+	maxImageSide         = 8192
+	chatImageInstruction = "Inspect attached images using native vision only. Do not use shell commands, Python, or external tools to process images. Preserve the requested output format and content."
 )
 
 // PrepareChatAttachments replaces supported inline image and audio parts with private, absolute @file refs.
@@ -28,6 +29,7 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 	cleanup := func() {}
 	total, count := 0, 0
 	audioTotal, audioCount := 0, 0
+	firstImageMsg := -1
 	var dir string
 	messagesCopied := false
 	store := func(name string, data []byte) (string, error) {
@@ -182,6 +184,9 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 				copied = append([]interface{}(nil), content...)
 			}
 			copied[j] = map[string]interface{}{"type": "text", "text": "@" + path}
+			if firstImageMsg == -1 {
+				firstImageMsg = i
+			}
 			total += len(data)
 			count++
 		}
@@ -192,6 +197,10 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 			}
 			req.Messages[i].Content = copied
 		}
+	}
+	if count > 0 {
+		parts := req.Messages[firstImageMsg].Content.([]interface{})
+		req.Messages[firstImageMsg].Content = append(parts, map[string]interface{}{"type": "text", "text": chatImageInstruction})
 	}
 	return req, cleanup, nil
 }
