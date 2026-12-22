@@ -229,12 +229,41 @@ func (s *GeminiService) askWithFallback(question string, modelName string) (stri
 	return "", nil, fmt.Errorf("failed to process request")
 }
 
+const plainAgentName = "wrapper-inference"
+
+func plainAgentEnabled() bool {
+	return parseEnvBool("ANTIGRAVITY_PLAIN_AGENT", false)
+}
+
+func appendPlainExecutionFlags(args []string) []string {
+	if plainAgentEnabled() {
+		return append(args,
+			"--agent", plainAgentName,
+			"--no-server",
+			"--sandbox",
+			"--settings", clientSettings(""),
+			"--disable-slash-commands",
+		)
+	}
+	if parseEnvBool("ANTIGRAVITY_SKIP_PERMISSIONS", false) {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if parseEnvBool("ANTIGRAVITY_SANDBOX", true) {
+		args = append(args, "--sandbox")
+	}
+	return args
+}
+
 func (s *GeminiService) buildCacheKey(question string, modelName string) string {
 	normalizedModel := strings.TrimSpace(modelName)
 	if normalizedModel == "" {
 		normalizedModel = "auto"
 	}
-	sum := sha256.Sum256([]byte(normalizedModel + "\n" + strings.TrimSpace(question)))
+	prefix := ""
+	if plainAgentEnabled() {
+		prefix = "plain-agent:" + plainAgentName + "\n"
+	}
+	sum := sha256.Sum256([]byte(prefix + normalizedModel + "\n" + strings.TrimSpace(question)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -587,20 +616,9 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 		args = append(args, "--model", resolved)
 	}
 
-	// Auto-approve tool permission prompts so headless invocations don't block
-	// on stdin. Opt-in because it is security sensitive.
-	if parseEnvBool("ANTIGRAVITY_SKIP_PERMISSIONS", false) {
-		args = append(args, "--dangerously-skip-permissions")
-	}
-
-	// Run agy in sandbox mode so it acts as a pure "brain": it can reason and
-	// answer but is stripped of the ability to touch the host system (no file
-	// writes, no shell side effects, no tool execution against the real env).
-	// Enabled by default; set ANTIGRAVITY_SANDBOX=false to allow agy full
-	// system access. This is the equivalent of running: agy -p --sandbox "...".
-	if parseEnvBool("ANTIGRAVITY_SANDBOX", true) {
-		args = append(args, "--sandbox")
-	}
+	// Auto-approve/sandbox flags; plain-agent mode forces sandboxed wrapper
+	// flags and never skips permissions.
+	args = appendPlainExecutionFlags(args)
 
 	cliCommand := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))
 	if cliCommand == "" {

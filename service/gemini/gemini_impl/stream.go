@@ -119,11 +119,10 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	if resolved, ok := resolveModelName(modelName); ok {
 		args = append(args, "--model", resolved)
 	}
-	if !clientTools && parseEnvBool("ANTIGRAVITY_SKIP_PERMISSIONS", false) {
-		args = append(args, "--dangerously-skip-permissions")
-	}
-	if clientTools || parseEnvBool("ANTIGRAVITY_SANDBOX", true) {
+	if clientTools {
 		args = append(args, "--sandbox")
+	} else {
+		args = appendPlainExecutionFlags(args)
 	}
 	cli := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))
 	if cli == "" {
