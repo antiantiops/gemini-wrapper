@@ -186,6 +186,11 @@ func (s *GeminiService) askWithFallback(question string, modelName string) (stri
 		}
 
 		answer, status, err := s.askOnce(question, attemptModel)
+		// Treat jetski diagnostic prefix as upstream failure, never cache or return as model text.
+		if err == nil && isJetskiDiagnostic(answer) {
+			status, err = jetskiDiagnosticError(answer)
+			return "", withStatusModel(status, attemptModel), err
+		}
 		// Treat empty answer as failure (e.g., quota exhausted but agy returned exit 0)
 		if err == nil && strings.TrimSpace(answer) == "" {
 			err = fmt.Errorf("model returned empty response (possibly quota exhausted or rate limited)")
@@ -242,7 +247,7 @@ func (s *GeminiService) getCached(key string) (string, *model.GeminiStatus, bool
 	s.mu.Lock()
 	entry, ok := s.cache[key]
 	if ok {
-		if now.After(entry.expiresAt) {
+		if now.After(entry.expiresAt) || isJetskiDiagnostic(entry.answer) {
 			delete(s.cache, key)
 		} else {
 			answer := entry.answer
@@ -257,6 +262,10 @@ func (s *GeminiService) getCached(key string) (string, *model.GeminiStatus, bool
 	if !ok {
 		return "", nil, false
 	}
+	if isJetskiDiagnostic(answer) {
+		s.deleteDiskCacheKey(key)
+		return "", nil, false
+	}
 
 	s.mu.Lock()
 	if _, exists := s.cache[key]; !exists && s.cacheMaxSize > 0 && len(s.cache) >= s.cacheMaxSize {
@@ -267,8 +276,31 @@ func (s *GeminiService) getCached(key string) (string, *model.GeminiStatus, bool
 	return answer, status, true
 }
 
+const jetskiNoOutputPrefix = "jetski: no output produced"
+
+func isJetskiDiagnostic(answer string) bool {
+	return strings.HasPrefix(strings.TrimSpace(answer), jetskiNoOutputPrefix)
+}
+
+func jetskiDiagnosticError(answer string) (*model.GeminiStatus, error) {
+	if strings.Contains(strings.ToLower(answer), "auto-denied") {
+		msg := "AGY command was auto-denied"
+		return &model.GeminiStatus{
+			HTTPStatus: http.StatusBadGateway,
+			Code:       "agy_permission_denied",
+			Message:    msg,
+		}, fmt.Errorf("%s", msg)
+	}
+	msg := "AGY returned no output"
+	return &model.GeminiStatus{
+		HTTPStatus: http.StatusBadGateway,
+		Code:       "agy_error",
+		Message:    msg,
+	}, fmt.Errorf("%s", msg)
+}
+
 func (s *GeminiService) setCached(key, answer string, status *model.GeminiStatus) {
-	if !s.cacheEnabled || strings.TrimSpace(answer) == "" {
+	if !s.cacheEnabled || strings.TrimSpace(answer) == "" || isJetskiDiagnostic(answer) {
 		return
 	}
 

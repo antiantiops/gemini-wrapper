@@ -1,6 +1,7 @@
 package gemini_impl
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -133,6 +134,16 @@ func TestCacheSetGetAndExpire(t *testing.T) {
 	}
 
 	key := svc.buildCacheKey("q", "m")
+	svc.diskCacheEnabled = true
+	svc.diskCachePath = filepath.Join(t.TempDir(), "cache.db")
+	if err := svc.initDiskCache(); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.diskDB.Close()
+	svc.setDiskCached(key, "jetski: no output produced", nil, time.Now().Add(time.Minute))
+	if _, _, ok := svc.getCached(key); ok {
+		t.Fatal("served stale CLI error from disk")
+	}
 	status := &model.GeminiStatus{HTTPStatus: 429, Model: "gemini-x"}
 	svc.setCached(key, "answer", status)
 
@@ -223,5 +234,86 @@ func TestDiskCacheReadThrough(t *testing.T) {
 	}
 	if len(svcReader.cache) != 1 {
 		t.Fatalf("expected memory cache repopulated from disk, size=%d", len(svcReader.cache))
+	}
+}
+
+func TestJetskiDiagnosticHandlingAndCachePoisoning(t *testing.T) {
+	// Fresh detection + sanitized 502 status
+	if !isJetskiDiagnostic("  jetski: no output produced; command auto-denied") {
+		t.Fatal("expected trimmed jetski prefix to be detected")
+	}
+	if isJetskiDiagnostic("The model said: jetski: no output produced") {
+		t.Fatal("expected model prose mentioning jetski not to match")
+	}
+	if isJetskiDiagnostic(`{"answer":"jetski: no output produced"}`) {
+		t.Fatal("expected JSON payload not to match")
+	}
+
+	permStatus, permErr := jetskiDiagnosticError("jetski: no output produced: command rm -rf / was auto-denied")
+	if permErr == nil || permStatus == nil || permStatus.HTTPStatus != 502 || permStatus.Code != "agy_permission_denied" {
+		t.Fatalf("unexpected permission denied error: status=%#v err=%v", permStatus, permErr)
+	}
+	if permStatus.Message != "AGY command was auto-denied" {
+		t.Fatalf("expected sanitized message, got %q", permStatus.Message)
+	}
+
+	genStatus, genErr := jetskiDiagnosticError("jetski: no output produced: internal timeout xyz")
+	if genErr == nil || genStatus == nil || genStatus.HTTPStatus != 502 || genStatus.Code != "agy_error" {
+		t.Fatalf("unexpected generic AGY error: status=%#v err=%v", genStatus, genErr)
+	}
+	if genStatus.Message != "AGY returned no output" {
+		t.Fatalf("expected sanitized generic message, got %q", genStatus.Message)
+	}
+
+	// Poisoned memory cache ignored and not written by setCached
+	svc := &GeminiService{
+		cacheEnabled: true,
+		cacheTTL:     time.Minute,
+		cacheMaxSize: 10,
+		cache:        map[string]cacheEntry{},
+	}
+	key := svc.buildCacheKey("q", "m")
+	svc.diskCacheEnabled = true
+	svc.diskCachePath = filepath.Join(t.TempDir(), "cache.db")
+	if err := svc.initDiskCache(); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.diskDB.Close()
+	svc.setDiskCached(key, "jetski: no output produced", nil, time.Now().Add(time.Minute))
+	if _, _, ok := svc.getCached(key); ok {
+		t.Fatal("served stale CLI error from disk")
+	}
+	svc.setCached(key, "jetski: no output produced", nil)
+	if len(svc.cache) != 0 {
+		t.Fatalf("expected setCached to reject jetski diagnostic, size=%d", len(svc.cache))
+	}
+	svc.cache[key] = cacheEntry{
+		answer:    "  jetski: no output produced: auto-denied",
+		expiresAt: time.Now().Add(time.Minute),
+	}
+	if _, _, ok := svc.getCached(key); ok {
+		t.Fatal("expected getCached to ignore poisoned memory entry")
+	}
+	if len(svc.cache) != 0 {
+		t.Fatalf("expected poisoned entry evicted from memory cache, size=%d", len(svc.cache))
+	}
+
+	// End-to-end Ask ignores poisoned cache, returns 502 error, does not cache error
+	fakeCLI := filepath.Join(t.TempDir(), "fake-agy")
+	script := "#!/bin/sh\necho 'jetski: no output produced: command auto-denied'\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0700); err != nil {
+		t.Fatalf("write fake CLI failed: %v", err)
+	}
+	t.Setenv("ANTIGRAVITY_CLI_COMMAND", fakeCLI)
+	svc.cache[key] = cacheEntry{
+		answer:    "jetski: no output produced: cached",
+		expiresAt: time.Now().Add(time.Minute),
+	}
+	_, status, err := svc.Ask("q", "m")
+	if err == nil || status == nil || status.HTTPStatus != 502 || status.Code != "agy_permission_denied" {
+		t.Fatalf("expected Ask to return 502 agy_permission_denied, got status=%#v err=%v", status, err)
+	}
+	if len(svc.cache) != 0 {
+		t.Fatalf("expected Ask not to cache error result, size=%d", len(svc.cache))
 	}
 }

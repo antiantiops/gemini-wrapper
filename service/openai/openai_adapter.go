@@ -930,6 +930,11 @@ func convertAntigravityError(err error, status *model.GeminiStatus) error {
 	if httpStatus >= 500 {
 		message = "An internal service error occurred"
 	}
+	if errCode == "agy_permission_denied" {
+		message = "AGY command was auto-denied"
+	} else if errCode == "agy_error" {
+		message = "AGY returned no output"
+	}
 
 	return &APIError{
 		HTTPStatus: httpStatus,
