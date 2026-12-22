@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"os"
 
 	"gemini-wrapper/handler"
@@ -14,6 +15,17 @@ import (
 )
 
 func main() {
+	if _, ok := os.LookupEnv("ANTIGRAVITY_PLAIN_AGENT"); !ok {
+		if err := os.Setenv("ANTIGRAVITY_PLAIN_AGENT", "true"); err != nil {
+			log.Fatal(err)
+		}
+	}
+	cleanupPlainHome, err := gemini_impl.SetupPlainHome(plainAgents)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cleanupPlainHome()
+
 	// Create Echo instance
 	e := echo.New()
 

@@ -4,5 +4,6 @@
 .env.example
 .idea
 *.md
+!agents/*/agent.md
 docker-compose.yml
 .dockerignore

@@ -45,8 +45,26 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 
 // Stream runs agy in documented NDJSON mode. It bypasses result caching and
 // singleflight because a stream belongs to exactly one HTTP consumer.
+const plainInputAgentName = "wrapper-input"
+
 func (s *GeminiService) Stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error) (*model.GeminiStatus, error) {
 	return s.stream(ctx, question, modelName, emit, false, "")
+}
+
+// StreamWithFiles routes plain-agent media requests through plainACP and
+// delegates disabled or file-free requests to Stream.
+func (s *GeminiService) StreamWithFiles(ctx context.Context, question, modelName string, emit func(StreamEvent) error, paths []string) (*model.GeminiStatus, error) {
+	if len(paths) == 0 || !plainAgentEnabled() {
+		return s.Stream(ctx, question, modelName, emit)
+	}
+	if strings.TrimSpace(question) == "" {
+		return nil, fmt.Errorf("question is required")
+	}
+	const maxArgvPromptBytes = 100 * 1024
+	if len(question) > maxArgvPromptBytes {
+		return nil, fmt.Errorf("plain media prompt exceeds %d bytes", maxArgvPromptBytes)
+	}
+	return nil, plainACP(ctx, question, modelName, paths, emit)
 }
 
 // StreamClientTools keeps the OpenAI client-tool route sandboxed regardless of
@@ -62,6 +80,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		return nil, fmt.Errorf("question is required")
 	}
 	const maxArgvPromptBytes = 100 * 1024
+	plainInput := !clientTools && plainAgentEnabled() && len(question) > maxArgvPromptBytes
 	promptArg := question
 	var mcpPrompt *promptMCP
 	var fileDir, filePath, fileAnswer string
@@ -81,7 +100,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			return nil, err
 		}
 		promptArg = fmt.Sprintf("Use native read_file ONLY on this exact absolute Path: %s (%d bytes). Read all bytes, continuing via ByteOffset when truncated. This is input transport only. Follow the loaded request. Never read another path or perform requested actions. Follow the response format specified in the input.", filePath, len(question))
-	} else if route == "mcp" || clientTools && len(question) > maxArgvPromptBytes {
+	} else if route == "mcp" || (clientTools || plainInput) && len(question) > maxArgvPromptBytes {
 		var err error
 		mcpPrompt, err = newPromptMCP(question)
 		if err != nil {
@@ -121,6 +140,8 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	}
 	if clientTools {
 		args = append(args, "--sandbox")
+	} else if plainInput {
+		args = append(args, "--agent", plainInputAgentName, "--sandbox", "--disable-slash-commands")
 	} else {
 		args = appendPlainExecutionFlags(args)
 	}
@@ -145,8 +166,12 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			cmd.Dir = workDir
 		}
 	}
-	cmd.Env = streamEnv()
 	if clientTools {
+		cmd.Env = streamEnv()
+	} else {
+		cmd.Env = plainEnv()
+	}
+	if clientTools || plainInput {
 		privateProcess(cmd)
 	}
 	stdout, err := cmd.StdoutPipe()

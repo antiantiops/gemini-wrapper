@@ -57,17 +57,18 @@ type OpenAITool struct {
 }
 
 type OpenAIChatCompletionRequest struct {
-	Model       string              `json:"model"`
-	Messages    []OpenAIChatMessage `json:"messages"`
-	Temperature *float64            `json:"temperature,omitempty"`
-	TopP        *float64            `json:"top_p,omitempty"`
-	N           int                 `json:"n,omitempty"`
-	Stream      bool                `json:"stream,omitempty"`
-	Stop        interface{}         `json:"stop,omitempty"`
-	MaxTokens   int                 `json:"max_tokens,omitempty"`
-	User        string              `json:"user,omitempty"`
-	Tools       []OpenAITool        `json:"tools,omitempty"`
-	ToolChoice  interface{}         `json:"tool_choice,omitempty"`
+	Model         string              `json:"model"`
+	Messages      []OpenAIChatMessage `json:"messages"`
+	Temperature   *float64            `json:"temperature,omitempty"`
+	TopP          *float64            `json:"top_p,omitempty"`
+	N             int                 `json:"n,omitempty"`
+	Stream        bool                `json:"stream,omitempty"`
+	Stop          interface{}         `json:"stop,omitempty"`
+	MaxTokens     int                 `json:"max_tokens,omitempty"`
+	User          string              `json:"user,omitempty"`
+	Tools         []OpenAITool        `json:"tools,omitempty"`
+	ToolChoice    interface{}         `json:"tool_choice,omitempty"`
+	PreparedPaths []string            `json:"-" form:"-" query:"-"`
 }
 
 type OpenAIChatCompletionChoice struct {

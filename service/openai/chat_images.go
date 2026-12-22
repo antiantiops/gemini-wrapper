@@ -26,6 +26,7 @@ const (
 
 // PrepareChatAttachments replaces supported inline image and audio parts with private, absolute @file refs.
 func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAIChatCompletionRequest, func(), error) {
+	req.PreparedPaths = nil
 	cleanup := func() {}
 	total, count := 0, 0
 	audioTotal, audioCount := 0, 0
@@ -98,6 +99,7 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 					cleanup()
 					return req, func() {}, serverAudioError()
 				}
+				req.PreparedPaths = append(req.PreparedPaths, path)
 				if copied == nil {
 					copied = append([]interface{}(nil), content...)
 				}
@@ -180,6 +182,7 @@ func PrepareChatAttachments(req model.OpenAIChatCompletionRequest) (model.OpenAI
 				cleanup()
 				return req, func() {}, serverImageError()
 			}
+			req.PreparedPaths = append(req.PreparedPaths, path)
 			if copied == nil {
 				copied = append([]interface{}(nil), content...)
 			}

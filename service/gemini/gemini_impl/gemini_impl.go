@@ -586,6 +586,27 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 	// so agy reads it from disk.
 	const maxArgvPromptBytes = 100 * 1024 // 100 KB safety margin for ARG_MAX
 
+	if plainAgentEnabled() && len(question) > maxArgvPromptBytes {
+		timeout := parseEnvSeconds("ANTIGRAVITY_CLI_TIMEOUT_SECONDS", 300)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		var final string
+		status, err := s.stream(ctx, question, modelName, func(ev StreamEvent) error {
+			if ev.Delta != "" {
+				final = ev.Delta
+			}
+			return nil
+		}, false, "")
+		if err != nil {
+			return "", status, err
+		}
+		answer := strings.TrimSpace(final)
+		if answer == "" {
+			return "", status, fmt.Errorf("received empty response from Antigravity")
+		}
+		return answer, status, nil
+	}
+
 	var promptTmpFile string // non-empty when we created a temp file
 	var args []string
 
@@ -624,15 +645,6 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 	if cliCommand == "" {
 		cliCommand = "agy"
 	}
-	configDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONFIG_DIR"))
-	if configDir == "" {
-		configDir = "/app/.gemini"
-	}
-	homeDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_HOME"))
-	if homeDir == "" {
-		homeDir = "/app"
-	}
-
 	// Bound the call so a hung CLI (e.g. waiting on auth) can't block forever.
 	timeout := parseEnvSeconds("ANTIGRAVITY_CLI_TIMEOUT_SECONDS", 300)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -660,11 +672,7 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 	}
 
 	// Set environment variables
-	cmd.Env = append(os.Environ(),
-		"HOME="+homeDir,
-		"ANTIGRAVITY_CONFIG_DIR="+configDir,
-		"XDG_CONFIG_HOME="+homeDir,
-	)
+	cmd.Env = plainEnv()
 
 	// Run command and capture output
 	output, err := cmd.CombinedOutput()
@@ -735,6 +743,28 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 	}
 
 	fmt.Printf("✓ Response received (%d chars)\n", len(answer))
+	return answer, status, nil
+}
+
+// AskWithFiles routes plain-agent media requests through plainACP without
+// caching, and delegates disabled or file-free requests to Ask.
+func (s *GeminiService) AskWithFiles(ctx context.Context, question, modelName string, paths []string) (string, *model.GeminiStatus, error) {
+	question = strings.TrimSpace(question)
+	if len(paths) == 0 || !plainAgentEnabled() {
+		return s.Ask(question, modelName)
+	}
+	var out strings.Builder
+	status, err := s.StreamWithFiles(ctx, question, modelName, func(ev StreamEvent) error {
+		out.WriteString(ev.Delta)
+		return nil
+	}, paths)
+	if err != nil {
+		return "", status, err
+	}
+	answer := strings.TrimSpace(out.String())
+	if answer == "" {
+		return "", status, fmt.Errorf("received empty response from Antigravity")
+	}
 	return answer, status, nil
 }
 

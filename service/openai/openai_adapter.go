@@ -85,7 +85,11 @@ func (a *AntigravityAdapter) CreateChatCompletionContext(ctx context.Context, re
 		answer, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc)
 		ok = len(toolCalls) > 0
 	} else {
-		answer, status, err = a.geminiService.Ask(prompt, modelName)
+		if backend, ok := a.geminiService.(*gemini_impl.GeminiService); ok && len(req.PreparedPaths) > 0 {
+			answer, status, err = backend.AskWithFiles(ctx, prompt, modelName, req.PreparedPaths)
+		} else {
+			answer, status, err = a.geminiService.Ask(prompt, modelName)
+		}
 		if len(req.Tools) == 0 {
 			toolCalls, ok = parseToolCalls(answer)
 		}
@@ -292,7 +296,7 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 			if attempt > 0 {
 				question += "\n\n[CORRECTIVE RETRY]: Previous response was empty. Return a nonempty answer."
 			}
-			status, err = streaming.Stream(ctx, question, modelName, func(event gemini_impl.StreamEvent) error {
+			onEvent := func(event gemini_impl.StreamEvent) error {
 				if event.Delta == "" {
 					return nil
 				}
@@ -307,7 +311,12 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 					}
 				}
 				return nil
-			})
+			}
+			if backend, ok := streaming.(*gemini_impl.GeminiService); ok && len(req.PreparedPaths) > 0 {
+				status, err = backend.StreamWithFiles(ctx, question, modelName, onEvent, req.PreparedPaths)
+			} else {
+				status, err = streaming.Stream(ctx, question, modelName, onEvent)
+			}
 			ansStr = answer.String()
 			if err != nil || strings.TrimSpace(ansStr) != "" {
 				break
