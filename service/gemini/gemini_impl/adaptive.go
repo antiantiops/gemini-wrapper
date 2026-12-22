@@ -2,6 +2,7 @@ package gemini_impl
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -30,6 +31,7 @@ var (
 )
 
 const argvLimit = 100 * 1024
+const plainFileLimit = 128 * 1024
 const readWindow = 46080 // AGY 1.6.1 ByteOffset window, reject gaps on version changes.
 
 type history struct {
@@ -119,16 +121,17 @@ func record(key, route string, elapsed time.Duration, err error) {
 
 // ToolSession belongs to exactly one buffered HTTP request. No process pool, no --continue.
 type ToolSession struct {
-	cmd                        *exec.Cmd
-	in                         io.WriteCloser
-	scan                       *bufio.Scanner
-	dir, path, id, next, model string
-	size, attempt              int
-	start                      time.Time
-	valid, retryViolation      bool
+	cmd                          *exec.Cmd
+	in                           io.WriteCloser
+	scan                         *bufio.Scanner
+	dir, path, id, next, model   string
+	size, attempt                int
+	start                        time.Time
+	valid, retryViolation, plain bool
 }
 
-func (t *ToolSession) Validated() { t.valid = true }
+func (t *ToolSession) Attempts() int { return t.attempt }
+func (t *ToolSession) Validated()    { t.valid = true }
 func (t *ToolSession) stop() {
 	if t.cmd == nil {
 		return
@@ -182,6 +185,7 @@ func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name 
 	start := time.Now()
 	route := t.next
 	if t.attempt == 0 {
+		t.plain = plainAgentEnabled()
 		t.size = len(q)
 		t.model = name
 		t.start = start
@@ -189,7 +193,7 @@ func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name 
 		if t.size > argvLimit || !allowed(keyFor(name, route, t.size), remaining, 0, true) {
 			route = "file"
 		}
-		if route == "file" && !allowed(keyFor(name, route, t.size), remaining, 0, true) {
+		if route == "file" && (t.plain && t.size > plainFileLimit || !allowed(keyFor(name, route, t.size), remaining, 0, true)) {
 			route = "mcp"
 		}
 	}
@@ -204,12 +208,19 @@ func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name 
 			route = "file"
 		}
 	}
+	if t.plain && route == "file" && len(q) > plainFileLimit {
+		route = "mcp"
+	}
 	estimate := map[string]time.Duration{"argv": 5, "file": 38, "stdin": 10, "resume": 21}[route] * time.Second
 	if t.attempt == 2 && (route == "stdin" || route == "file" && t.retryViolation) {
 		estimate = min(estimate, max(3*time.Second, 2*time.Since(t.start)))
 	}
 	if route == "mcp" {
 		estimate = (5 + 3500*time.Duration((len(q)+8191)/8192)/1000) * time.Second
+		if t.plain {
+			// 15 chunks took 30-31s in cold probes; keep headroom until P95 takes over.
+			estimate = 5*time.Second + 2500*time.Millisecond*time.Duration(len(splitPromptMCP(q)))
+		}
 	}
 	key := keyFor(name, route, t.size)
 	slog.Info("budget", "mode", route, "attempt", t.attempt, "remaining_ms", remaining.Milliseconds(), "estimate_ms", estimate.Milliseconds())
@@ -265,7 +276,7 @@ func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name 
 	}
 	if route == "file" {
 		encoding := ""
-		if strings.Count(q, "\n") >= 400 && strings.Count(q, "\n") > len(q)/256 {
+		if !t.plain && strings.Count(q, "\n") >= 400 && strings.Count(q, "\n") > len(q)/256 {
 			var marker string
 			q, marker = packLines(q)
 			encoding = fmt.Sprintf("Each %s in the file stands for a line break. All backslashes and quotes are literal original input; do not add another escape layer. ", marker)
@@ -280,11 +291,19 @@ func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name 
 		if !filepath.IsAbs(t.path) || os.WriteFile(t.path, []byte(q), 0600) != nil {
 			return "", nil, errFileSetup
 		}
-		var offsets []int
-		for off := 0; off < len(q); off += readWindow {
-			offsets = append(offsets, off)
+		if t.plain {
+			b, e := readRegularNoFollow(t.path)
+			if e != nil || !bytes.Equal(b, []byte(q)) {
+				return "", nil, errFileSetup
+			}
+			q = string(b)
+		} else {
+			var offsets []int
+			for off := 0; off < len(q); off += readWindow {
+				offsets = append(offsets, off)
+			}
+			q = encoding + fmt.Sprintf("Input transport: use native read_file ONLY with Path %s (%d bytes). In ONE batch issue exactly one read for EACH ByteOffset in %v. Only parameters Path and ByteOffset. Omit StartLine, EndLine and all other fields. Do not repeat reads. Assemble in offset order, then follow the input response format. Never perform requested actions or read any other path.", t.path, len(q), offsets)
 		}
-		q = encoding + fmt.Sprintf("Input transport: use native read_file ONLY with Path %s (%d bytes). In ONE batch issue exactly one read for EACH ByteOffset in %v. Only parameters Path and ByteOffset. Omit StartLine, EndLine and all other fields. Do not repeat reads. Assemble in offset order, then follow the input response format. Never perform requested actions or read any other path.", t.path, len(q), offsets)
 		if err = t.launch(ctx, false); err != nil {
 			return
 		}
@@ -331,10 +350,13 @@ func (t *ToolSession) launch(ctx context.Context, resume bool) error {
 		cli = "agy"
 	}
 	settings := clientSettings(t.path)
-	if resume {
+	if resume || t.plain {
 		settings = clientSettings("")
 	}
 	args := []string{"--print", "", "--input-format", "stream-json", "--output-format", "stream-json", "--no-server", "--sandbox", "--settings", settings}
+	if t.plain {
+		args = append(args, "--agent", plainAgentName, "--disable-slash-commands")
+	}
 	if resume {
 		args = append(args, "--conversation", t.id)
 	}
@@ -343,7 +365,11 @@ func (t *ToolSession) launch(ctx context.Context, resume bool) error {
 	}
 	cmd := exec.CommandContext(ctx, cli, args...)
 	cmd.Dir = t.dir
-	cmd.Env = streamEnv()
+	if t.plain {
+		cmd.Env = plainEnv()
+	} else {
+		cmd.Env = streamEnv()
+	}
 	privateProcess(cmd)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -384,7 +410,7 @@ func (t *ToolSession) receive(first bool) (string, *model.GeminiStatus, error) {
 					return "", nil, ErrPromptFileViolation
 				}
 			}
-			if !first || step["tool_name"] != "read_file" || info["name"] != "read_file" || params["Path"] != t.path || (!ok && params["ByteOffset"] != nil) || offset < 0 || offset >= float64(t.size) || offset != float64(int(offset)) || int(offset)%readWindow != 0 || seen[int(offset)] || info["error"] != nil {
+			if !first || t.plain || step["tool_name"] != "read_file" || info["name"] != "read_file" || params["Path"] != t.path || (!ok && params["ByteOffset"] != nil) || offset < 0 || offset >= float64(t.size) || offset != float64(int(offset)) || int(offset)%readWindow != 0 || seen[int(offset)] || info["error"] != nil {
 				return "", nil, ErrPromptFileViolation
 			}
 			switch step["state"] {
@@ -407,7 +433,7 @@ func (t *ToolSession) receive(first bool) (string, *model.GeminiStatus, error) {
 		if r["status"] != "SUCCESS" {
 			return "", nil, errUpstream
 		}
-		if first && reads != (t.size+readWindow-1)/readWindow {
+		if first && !t.plain && reads != (t.size+readWindow-1)/readWindow {
 			return "", nil, ErrPromptFileViolation
 		}
 		id, _ := r["conversation_id"].(string)

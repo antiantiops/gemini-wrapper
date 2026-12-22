@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -26,8 +27,9 @@ const (
 )
 
 var (
-	acpImageNameRe = regexp.MustCompile(`^image-[0-9]+\.(jpg|png|gif|webp)$`)
-	acpAudioNameRe = regexp.MustCompile(`^audio-[0-9]+\.(wav|mp3|mp4)$`)
+	acpImageNameRe      = regexp.MustCompile(`^image-[0-9]+\.(jpg|png|gif|webp)$`)
+	acpAudioNameRe      = regexp.MustCompile(`^audio-[0-9]+\.(wav|mp3|mp4)$`)
+	uploadedMediaNameRe = regexp.MustCompile(`^uploaded_media_([0-9]+)_[0-9]+\.[a-zA-Z0-9]+$`)
 )
 
 type acpRequest struct {
@@ -73,6 +75,15 @@ type acpUpdateParams struct {
 }
 
 func plainACP(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error) error {
+	return runACP(ctx, question, modelName, paths, emit, nil)
+}
+
+func runACP(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string) error {
+	clearID := func() {
+		if id != nil {
+			*id = ""
+		}
+	}
 	promptText, mediaBlocks, err := prepareACPAttachments(question, paths)
 	if err != nil {
 		return err
@@ -169,13 +180,15 @@ func plainACP(ctx context.Context, question, modelName string, paths []string, e
 			}
 			var env acpEnvelope
 			if err := json.Unmarshal(line, &env); err != nil {
+				clearID()
 				return nil, errors.New("acp: malformed json line")
 			}
 			hasID := len(bytes.TrimSpace(env.ID)) > 0 && !bytes.Equal(bytes.TrimSpace(env.ID), []byte("null"))
 
 			// Reject any server-initiated RPC request (id + method).
 			if hasID && env.Method != "" {
-				return nil, errors.New("acp: server request rejected")
+				clearID()
+				return nil, fmt.Errorf("acp: server request rejected: %w", ErrPromptFileViolation)
 			}
 			// Reject any JSON-RPC error payload.
 			if len(bytes.TrimSpace(env.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(env.Error), []byte("null")) {
@@ -187,11 +200,13 @@ func plainACP(ctx context.Context, question, modelName string, paths []string, e
 				if env.Method == "session/update" {
 					var upd acpUpdateParams
 					if err := json.Unmarshal(env.Params, &upd); err != nil {
+						clearID()
 						return nil, errors.New("acp: malformed session update")
 					}
 					switch upd.Update.SessionUpdate {
 					case "tool_call", "tool_call_update":
-						return nil, errors.New("acp: tool call rejected")
+						clearID()
+						return nil, fmt.Errorf("acp: tool call rejected: %w", ErrPromptFileViolation)
 					case "agent_message_chunk":
 						if !allowStream || sessionID == "" || upd.SessionID != sessionID {
 							continue
@@ -206,23 +221,27 @@ func plainACP(ctx context.Context, question, modelName string, paths []string, e
 						}
 					default:
 						if strings.Contains(upd.Update.SessionUpdate, "tool_call") {
-							return nil, errors.New("acp: tool call rejected")
+							clearID()
+							return nil, fmt.Errorf("acp: tool call rejected: %w", ErrPromptFileViolation)
 						}
 						// Ignore thoughts and other benign updates.
 					}
 					continue
 				}
 				if strings.Contains(env.Method, "tool_call") {
-					return nil, errors.New("acp: tool call rejected")
+					clearID()
+					return nil, fmt.Errorf("acp: tool call rejected: %w", ErrPromptFileViolation)
 				}
 				continue
 			}
 
 			if !hasID {
+				clearID()
 				return nil, errors.New("acp: missing response id")
 			}
 			var gotID int
 			if err := json.Unmarshal(env.ID, &gotID); err != nil || gotID != expectedID {
+				clearID()
 				return nil, errors.New("acp: unexpected response id")
 			}
 			return env.Result, nil
@@ -284,12 +303,16 @@ func plainACP(ctx context.Context, question, modelName string, paths []string, e
 	}); err != nil {
 		return err
 	}
+	if id != nil {
+		*id = sessionID
+	}
 	promptResRaw, err := waitResp(acpIDSessionPrompt, sessionID, true)
 	if err != nil {
 		return err
 	}
 	var promptRes acpPromptResult
 	if err := json.Unmarshal(promptResRaw, &promptRes); err != nil {
+		clearID()
 		return errors.New("acp: malformed prompt result")
 	}
 	if promptRes.StopReason != "end_turn" {
@@ -429,4 +452,69 @@ func readRegularNoFollow(path string) ([]byte, error) {
 		return nil, errors.New("file changed during open")
 	}
 	return io.ReadAll(f)
+}
+
+func mediaReady(id string, paths []string) bool {
+	if len(paths) == 0 || !conversationID.MatchString(id) {
+		return false
+	}
+	configDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONFIG_DIR"))
+	if configDir == "" {
+		configDir = "/app/.gemini"
+	}
+	if !filepath.IsAbs(configDir) {
+		abs, err := filepath.Abs(configDir)
+		if err != nil {
+			return false
+		}
+		configDir = abs
+	}
+	base := filepath.Clean(configDir)
+	for _, seg := range []string{"antigravity-cli", "brain", id, ".user_uploaded"} {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, filepath.Separator) {
+			return false
+		}
+		base = filepath.Join(base, seg)
+		info, err := os.Lstat(base)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return false
+		}
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil || len(entries) != len(paths) {
+		return false
+	}
+	matched := make([]string, len(paths))
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+			return false
+		}
+		name := entry.Name()
+		m := uploadedMediaNameRe.FindStringSubmatch(name)
+		if m == nil {
+			return false
+		}
+		idx, err := strconv.Atoi(m[1])
+		if err != nil || idx < 0 || idx >= len(paths) || matched[idx] != "" {
+			return false
+		}
+		matched[idx] = filepath.Join(base, name)
+	}
+	for i, uploadedPath := range matched {
+		if uploadedPath == "" {
+			return false
+		}
+		got, err := readRegularNoFollow(uploadedPath)
+		if err != nil {
+			return false
+		}
+		want, err := readRegularNoFollow(paths[i])
+		if err != nil {
+			return false
+		}
+		if !bytes.Equal(got, want) {
+			return false
+		}
+	}
+	return true
 }

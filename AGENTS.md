@@ -21,20 +21,20 @@ Requests with declared `tools` take the client-tool path first. For Chat Complet
 
 - `agents.go` embeds `agents/wrapper-inference/agent.md` and `agents/wrapper-input/agent.md`. Preserve `excludeDefaultComponents: true` in both. Denying execution alone still lets the model see and attempt native tools. Do not expose `run_command`, `read_file` or native writes to plain inference. `manage_task` may still appear.
 - Keep sandboxing and the temporary HOME in `plain_home.go`. Only `wrapper-input` inherits MCP for prompt chunks. Never grant general filesystem access to repair a transport failure.
-- `service/openai/chat_images.go` prepares attachments. Keep `PreparedPaths` internal. In `plain_acp.go`, validate request-owned paths, reject symlinks and send the bytes, not an `@file` reference. An unrestricted reader could access files outside the request. Reject unexpected ACP tool calls and server requests; preserve cancellation, terminal-state checks and cleanup.
+- `service/openai/chat_images.go` prepares attachments. Keep `PreparedPaths` internal. In `plain_acp.go`, validate request-owned paths, reject symlinks and send the bytes, not an `@file` reference. An unrestricted reader could access files outside the request. See `media.go` for early cutoff and verified same-session CLI fallback. Reject unexpected ACP tool calls and server requests; preserve cancellation, terminal-state checks and cleanup.
 - Keep ordinary non-streaming `Ask` cache, deduplication and eligible `FALLBACK_MODEL` behavior separate from streaming and client tools. Never restart inference after emitting text. Do not pool ordinary requests. Explicit `/v1/sessions` retain their own process and serialize turns; see `service/agy_session/manager.go`.
 
 ## Client tools belong to the caller
 
 AGY proposes a call; the external client executes it. Validate the tool name, arguments and `tool_choice` before returning calls, including supported Responses API function calls. Never execute a client's tool inside the wrapper.
 
-- Preserve `ClientTurn` in `adaptive.go`: argv for short prompts, private file or request-local MCP chunks when needed. Check required file offsets or chunk coverage and a successful terminal result. Preserve transport health checks and cleanup.
+- Custom File stages up to 128 KiB privately and sends verified content on NDJSON stdin; never enable native reads. Preserve `ClientTurn` in `adaptive.go`: argv for short prompts, private file or request-local MCP chunks when needed. Check required file offsets or chunk coverage and a successful terminal result. Preserve transport health checks and cleanup.
 - Share one 55-second budget across at most two attempts. Transport fallback and corrective retry compete for the same retry slot. Return a structured error rather than silently switching models.
 - Buffer client-tool SSE until output is validated. Do not send speculative arguments or a role-only chunk to keep the connection open.
 
 ## Verify changes
 
-Run `go test ./...` and `go vet ./...` for Go changes. Start with `plain_agent_test.go`, `plain_acp_test.go`, `stream_test.go` and `service/openai/adaptive_test.go` for routing changes.
+Run `go test ./...` and `go vet ./...` for Go changes. Start with `plain_agent_test.go`, `plain_acp_test.go`, `media_test.go`, `stream_test.go` and `service/openai/adaptive_test.go` for routing changes.
 
 For transport changes, use an isolated candidate with real AGY and synthetic inputs. Test JSON and SSE, prompt boundaries, Unicode tool arguments, cancellation and failure before headers. Verify model ID and tool schema across **all** generation metadata rows, not just the first. Check for native tool events separately. Compare attachment hashes and answer correctness independently: intact audio does not guarantee correct interpretation. Use a synthetic out-of-request canary to check isolation. Never log credentials or private conversations.
 

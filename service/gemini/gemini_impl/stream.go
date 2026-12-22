@@ -51,7 +51,7 @@ func (s *GeminiService) Stream(ctx context.Context, question, modelName string, 
 	return s.stream(ctx, question, modelName, emit, false, "")
 }
 
-// StreamWithFiles routes plain-agent media requests through plainACP and
+// StreamWithFiles routes plain-agent media requests through monitored ACP and
 // delegates disabled or file-free requests to Stream.
 func (s *GeminiService) StreamWithFiles(ctx context.Context, question, modelName string, emit func(StreamEvent) error, paths []string) (*model.GeminiStatus, error) {
 	if len(paths) == 0 || !plainAgentEnabled() {
@@ -64,7 +64,13 @@ func (s *GeminiService) StreamWithFiles(ctx context.Context, question, modelName
 	if len(question) > maxArgvPromptBytes {
 		return nil, fmt.Errorf("plain media prompt exceeds %d bytes", maxArgvPromptBytes)
 	}
-	return nil, plainACP(ctx, question, modelName, paths, emit)
+	var session ToolSession
+	defer session.Close()
+	err := s.MediaTurn(ctx, &session, question, modelName, paths, emit)
+	if err == nil {
+		session.Validated()
+	}
+	return nil, err
 }
 
 // StreamClientTools keeps the OpenAI client-tool route sandboxed regardless of
@@ -85,7 +91,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	var mcpPrompt *promptMCP
 	var fileDir, filePath, fileAnswer string
 	fileRead := false
-	if route == "" && clientTools && len(question) > maxArgvPromptBytes && len(question) <= 128*1024 {
+	if route == "" && clientTools && !plainAgentEnabled() && len(question) > maxArgvPromptBytes && len(question) <= 128*1024 {
 		root, err := filepath.Abs(os.TempDir())
 		if err != nil {
 			return nil, err
@@ -139,7 +145,15 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		args = append(args, "--model", resolved)
 	}
 	if clientTools {
-		args = append(args, "--sandbox")
+		if plainAgentEnabled() && filePath == "" {
+			agent := plainAgentName
+			if mcpPrompt != nil {
+				agent = plainInputAgentName
+			}
+			args = append(args, "--agent", agent, "--sandbox", "--disable-slash-commands")
+		} else {
+			args = append(args, "--sandbox")
+		}
 	} else if plainInput {
 		args = append(args, "--agent", plainInputAgentName, "--sandbox", "--disable-slash-commands")
 	} else {
@@ -166,7 +180,7 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			cmd.Dir = workDir
 		}
 	}
-	if clientTools {
+	if clientTools && (!plainAgentEnabled() || filePath != "") {
 		cmd.Env = streamEnv()
 	} else {
 		cmd.Env = plainEnv()

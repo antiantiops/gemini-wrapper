@@ -1,6 +1,6 @@
 # Gemini Wrapper: adaptive recovery and custom agents
 
-**These are sibling paths, not successive stages.** Adaptive recovery decides how to deliver a client-tool prompt and whether a second attempt is worth the remaining time. Custom agents decide which capabilities AGY sees during plain inference. Neither path is the other's backup.
+Custom agents restrict capabilities on both paths. Adaptive routing selects a transport and shares one recovery slot. Media uses ACP first; CLI resume requires the original session and verified attachments.
 
 This guide covers the default `/v1/chat/completions` backend. `main.go` enables `ANTIGRAVITY_PLAIN_AGENT` when unset; explicit `false` selects legacy plain behavior. Explicit `/v1/sessions` are separate.
 
@@ -8,7 +8,7 @@ This guide covers the default `/v1/chat/completions` backend. `main.go` enables 
 
 ```mermaid
 flowchart TD
-    A[Chat Completions] --> B{Nonempty tools list?}
+    A[Chat Completions] --> I{Prepared media?}
     B -->|Yes| C[Client tools: adaptive transport]
     C --> D[Validate response before JSON or SSE]
     D -->|Valid| E[Answer or proposed call for client]
@@ -17,16 +17,16 @@ flowchart TD
     G -->|Valid| E
     G -->|Invalid| H[Structured error]
     F -->|No| H
-    B -->|No| I{Prepared media?}
+    I -->|No| B{Nonempty tools list?}
     I -->|Yes| J{Prompt over 100 KiB?}
     J -->|Yes| K[Reject without truncation]
     J -->|No| L[wrapper-inference: inline ACP media]
-    I -->|No| M{Prompt over 100 KiB?}
+    B -->|No| M{Prompt over 100 KiB?}
     M -->|Yes| N[wrapper-input: CLI plus MCP chunks]
     M -->|No| O[wrapper-inference: CLI text]
 ```
 
-Measure the assembled prompt in bytes, not the HTTP body. Declared tools take precedence even with `tool_choice: none`. Do not assume a request containing both tools and media gets the plain ACP path.
+Measure the assembled prompt in bytes, not the HTTP body. Media with declared tools still uses the client proposal validator, including `tool_choice: none`.
 
 ## 1. Client tools: choose early, recover once
 
@@ -37,8 +37,8 @@ The goal is to avoid paying for the same context twice. AGY proposes calls. The 
 | Mechanism | When used | What gets sent |
 | --- | --- | --- |
 | `argv` | Healthy route, prompt at most 100 KiB | Full prompt as a CLI argument |
-| Private file | Larger prompt or unavailable `argv` | Request-local file; check `read_file` path, byte offsets, coverage and terminal success |
-| MCP | File route unavailable and sufficient time remains | Request-local `read_chunk` calls, 8 KiB chunks; require full coverage |
+| Private file | Larger prompt or unavailable `argv` | Up to 128 KiB: wrapper rereads and checks the private file, then feeds the bytes to AGY on NDJSON stdin. No native file access.
+| MCP | File unavailable or over 128 KiB, if budget permits | Request-local `read_chunk` calls, 8 KiB chunks; require full coverage |
 | `stdin` | Correcting output after a successful file turn | Only the corrective instruction, on the same live AGY process |
 
 `--resume` restores an eligible conversation by ID. After `argv` or MCP, a valid conversation ID allows a short correction via resume. If writing to the live process fails with `EPIPE`, resume is possible only with a valid ID and enough time. No process or conversation is shared across unrelated requests. **This is context reuse, not a parallel standby model.**
@@ -57,7 +57,7 @@ Track health by model, route and prompt-size bucket. Three counted transport fai
 
 For recovery, require **remaining time > estimated duration + 1 second**. The first `argv` or file attempt skips this duration gate, but not cooldown. MCP is budget-checked even on attempt one.
 
-- Initial estimates: `argv` 5 s, file 38 s, `stdin` 10 s, resume 21 s, MCP 5 s plus approximately 3.5 s per chunk (whole seconds).
+- Initial estimates: `argv` 5 s, file 38 s, `stdin` 10 s, resume 21 s, MCP 5 s plus 2.5 s per chunk under Custom Agent (legacy: 3.5 s, rounded down to whole seconds).
 - Some recovery estimates adjust to observed first-turn elapsed time. With at least five successful samples, use the route's P95 from up to 40 recent successes instead. Estimates are not separate timeouts.
 
 **Example:** A 120 KiB client-tool prompt finishes its file turn after 42 s, but the proposed arguments fail validation. With 13 s left and no historical override, a 10 s `stdin` correction fits. If the pipe is broken, a 21 s resume does not fit. Return an error instead of launching late. The wrapper does not reserve 13 s or start a second inference in advance.
@@ -69,6 +69,12 @@ A permission denial can stop execution but still leave the model planning a shel
 - **Short text:** `wrapper-inference` uses CLI `--print` without inherited MCP. Plain streaming can forward deltas; never replace an answer after emitting text.
 - **Long text:** `wrapper-input` inherits the request's MCP chunk reader. This reuses the chunk transport, not the client-tool retry loop. Never broaden filesystem permissions to load a prompt.
 - **Images and audio:** `wrapper-inference` uses Agent Client Protocol (ACP) over stdio. The wrapper validates its own prepared attachment paths and sends inline bytes. An `@file` reference alone cannot supply media without a reader; restoring a general reader could expose unrelated files. Reject unexpected tool calls and server requests.
+
+### Early media recovery
+
+[MediaTurn](service/gemini/gemini_impl/media.go) monitors time to first nonblank output. With sufficient budget and healthy CLI resume, reserve its P95 (cold: 21 s) plus 2 s. Stop waiting at the earlier of that cutoff and 1.5 times ACP P95 (cold: 45 s wait, floor: 5 s). After first content, never replace the stream. Plain media shares one configured CLI timeout with recovery; tool requests also have the 55 s cap. A cutoff measures silence, not proof of upstream failure.
+
+Stop and reap ACP before launching restricted CLI `--conversation` with a short stdin continuation. Require the request session UUID and byte-for-byte matching ordered `.user_uploaded` artifacts. CLI must report the same ID and no native operations. No text-only replay: if ACP is unavailable before upload, the circuit is open, bytes differ, a forbidden tool occurs, or time is insufficient, return an error. A saved attachment alone cannot guarantee model comprehension. At most one fallback or validation correction, never both.
 
 ```mermaid
 sequenceDiagram
@@ -82,7 +88,12 @@ sequenceDiagram
         A-->>W: Acknowledge or fail before prompt
     end
     W->>A: session/prompt (text and inline image/audio blocks)
-    A-->>W: Message chunks and end_turn
+    alt First output arrives
+        A-->>W: Message chunks and end_turn
+    else Silent cutoff or transport error with verified uploads
+        W->>A: Stop ACP, resume same session via restricted CLI stdin
+        A-->>W: Checked terminal result
+    end
     W->>W: Close process and clean request workspace
 ```
 
@@ -90,9 +101,9 @@ sequenceDiagram
 
 | Concern | Client tools | Plain custom agents |
 | --- | --- | --- |
-| Model choice | Caller via CLI `--model` | Same resolver; CLI `--model` or ACP `session/set_model` |
+| Model choice | Caller via CLI `--model` or ACP `session/set_model` | Same resolver; CLI `--model` or ACP `session/set_model` |
 | Large text | Adaptive file or MCP route | MCP directly; no native file reader |
-| Recovery | Shared 55 s cap, at most one recovery | No inherited client-tool budget. Ordinary non-streaming `Ask` may use configured model fallback; media bypasses that path. |
+| Recovery | Shared 55 s cap, at most one recovery | Media uses the earlier of caller and configured CLI deadline. Ordinary non-streaming `Ask` may use configured model fallback; media bypasses that path. |
 | Native tools | Guard transport reads and reject unexpected actions; client owns execution | Exclude default components before generation |
 | Streaming | Buffer until validated | Forward deltas; no restart after output |
 
