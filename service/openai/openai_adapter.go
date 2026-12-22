@@ -535,7 +535,12 @@ func buildPromptFromRequest(req model.OpenAIChatCompletionRequest) string {
 		content := flattenMessageContent(m.Content)
 		if len(m.ToolCalls) > 0 {
 			callsBytes, _ := json.Marshal(m.ToolCalls)
-			content = fmt.Sprintf("[assistant tool calls] %s", string(callsBytes))
+			toolCallsText := fmt.Sprintf("[assistant tool calls] %s", string(callsBytes))
+			if content != "" {
+				content = content + "\n" + toolCallsText
+			} else {
+				content = toolCallsText
+			}
 		}
 		if m.ToolCallID != "" {
 			content = fmt.Sprintf("[tool result for %s] %s", m.ToolCallID, content)
