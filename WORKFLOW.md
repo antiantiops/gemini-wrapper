@@ -1,0 +1,109 @@
+# Gemini Wrapper: adaptive recovery and custom agents
+
+**These are sibling paths, not successive stages.** Adaptive recovery decides how to deliver a client-tool prompt and whether a second attempt is worth the remaining time. Custom agents decide which capabilities AGY sees during plain inference. Neither path is the other's backup.
+
+This guide covers the default `/v1/chat/completions` backend. `main.go` enables `ANTIGRAVITY_PLAIN_AGENT` when unset; explicit `false` selects legacy plain behavior. Explicit `/v1/sessions` are separate.
+
+## Request routing
+
+```mermaid
+flowchart TD
+    A[Chat Completions] --> B{Nonempty tools list?}
+    B -->|Yes| C[Client tools: adaptive transport]
+    C --> D[Validate response before JSON or SSE]
+    D -->|Valid| E[Answer or proposed call for client]
+    D -->|Invalid| F{Eligible recovery within budget?}
+    F -->|Once| G[Correct and validate again]
+    G -->|Valid| E
+    G -->|Invalid| H[Structured error]
+    F -->|No| H
+    B -->|No| I{Prepared media?}
+    I -->|Yes| J{Prompt over 100 KiB?}
+    J -->|Yes| K[Reject without truncation]
+    J -->|No| L[wrapper-inference: inline ACP media]
+    I -->|No| M{Prompt over 100 KiB?}
+    M -->|Yes| N[wrapper-input: CLI plus MCP chunks]
+    M -->|No| O[wrapper-inference: CLI text]
+```
+
+Measure the assembled prompt in bytes, not the HTTP body. Declared tools take precedence even with `tool_choice: none`. Do not assume a request containing both tools and media gets the plain ACP path.
+
+## 1. Client tools: choose early, recover once
+
+The goal is to avoid paying for the same context twice. AGY proposes calls. The client, not AGY, decides whether to execute them. The wrapper validates tool names, arguments and `tool_choice` before releasing JSON or starting tool SSE.
+
+### Four mechanisms, not four sequential attempts
+
+| Mechanism | When used | What gets sent |
+| --- | --- | --- |
+| `argv` | Healthy route, prompt at most 100 KiB | Full prompt as a CLI argument |
+| Private file | Larger prompt or unavailable `argv` | Request-local file; check `read_file` path, byte offsets, coverage and terminal success |
+| MCP | File route unavailable and sufficient time remains | Request-local `read_chunk` calls, 8 KiB chunks; require full coverage |
+| `stdin` | Correcting output after a successful file turn | Only the corrective instruction, on the same live AGY process |
+
+`--resume` restores an eligible conversation by ID. After `argv` or MCP, a valid conversation ID allows a short correction via resume. If writing to the live process fails with `EPIPE`, resume is possible only with a valid ID and enough time. No process or conversation is shared across unrelated requests. **This is context reuse, not a parallel standby model.**
+
+### One deadline and one recovery slot
+
+`clientToolResponse` caps the entire request at **55 seconds** or the caller's earlier deadline. At most two attempts share that deadline. A transport fallback and an output correction compete for the same second attempt.
+
+- An `E2BIG` launch failure can switch `argv` to file. File setup failure can switch file to MCP. If that was already attempt two, stop. Never walk the whole chain.
+- Empty or invalid output can trigger a correction. Reuse context only when eligible. A transport violation resets the process; do not trust that context. Other failures can end the request immediately.
+- Do not silently switch models, reset the clock, or send speculative SSE chunks. An upstream router can have a shorter time-to-headers limit.
+
+### How late backups are avoided
+
+Track health by model, route and prompt-size bucket. Three counted transport failures open a 10-minute cooldown. Success resets that counter. Timeouts and protocol violations are tracked separately; not every error trips the breaker.
+
+For recovery, require **remaining time > estimated duration + 1 second**. The first `argv` or file attempt skips this duration gate, but not cooldown. MCP is budget-checked even on attempt one.
+
+- Initial estimates: `argv` 5 s, file 38 s, `stdin` 10 s, resume 21 s, MCP 5 s plus approximately 3.5 s per chunk (whole seconds).
+- Some recovery estimates adjust to observed first-turn elapsed time. With at least five successful samples, use the route's P95 from up to 40 recent successes instead. Estimates are not separate timeouts.
+
+**Example:** A 120 KiB client-tool prompt finishes its file turn after 42 s, but the proposed arguments fail validation. With 13 s left and no historical override, a 10 s `stdin` correction fits. If the pipe is broken, a 21 s resume does not fit. Return an error instead of launching late. The wrapper does not reserve 13 s or start a second inference in advance.
+
+## 2. Plain inference: remove capabilities before generation
+
+A permission denial can stop execution but still leave the model planning a shell command. Both embedded agents use `excludeDefaultComponents: true` and sandboxing. Keep native `run_command`, `read_file` and writes out of plain inference. `manage_task` may still be visible.
+
+- **Short text:** `wrapper-inference` uses CLI `--print` without inherited MCP. Plain streaming can forward deltas; never replace an answer after emitting text.
+- **Long text:** `wrapper-input` inherits the request's MCP chunk reader. This reuses the chunk transport, not the client-tool retry loop. Never broaden filesystem permissions to load a prompt.
+- **Images and audio:** `wrapper-inference` uses Agent Client Protocol (ACP) over stdio. The wrapper validates its own prepared attachment paths and sends inline bytes. An `@file` reference alone cannot supply media without a reader; restoring a general reader could expose unrelated files. Reject unexpected tool calls and server requests.
+
+```mermaid
+sequenceDiagram
+    participant W as Wrapper
+    participant A as Sandboxed AGY process
+    W->>A: initialize
+    W->>A: session/new (no MCP servers)
+    A-->>W: Session ID
+    opt Explicit model requested
+        W->>A: session/set_model (session ID, model ID)
+        A-->>W: Acknowledge or fail before prompt
+    end
+    W->>A: session/prompt (text and inline image/audio blocks)
+    A-->>W: Message chunks and end_turn
+    W->>W: Close process and clean request workspace
+```
+
+## 3. What is shared and what stays separate?
+
+| Concern | Client tools | Plain custom agents |
+| --- | --- | --- |
+| Model choice | Caller via CLI `--model` | Same resolver; CLI `--model` or ACP `session/set_model` |
+| Large text | Adaptive file or MCP route | MCP directly; no native file reader |
+| Recovery | Shared 55 s cap, at most one recovery | No inherited client-tool budget. Ordinary non-streaming `Ask` may use configured model fallback; media bypasses that path. |
+| Native tools | Guard transport reads and reject unexpected actions; client owns execution | Exclude default components before generation |
+| Streaming | Buffer until validated | Forward deltas; no restart after output |
+
+Known model aliases are normalized. Other model IDs pass through to AGY. An empty model or `antigravity-default` leaves the AGY default in place. Neither custom agent pins a model.
+
+**Same input size, different decisions:** 120 KiB of text with tools normally starts on file. Without tools it uses `wrapper-input` and MCP. With a picture and no tools it is rejected because the assembled media prompt exceeds 100 KiB.
+
+## Verify changes
+
+- Test both sides of 100 KiB, unavailable routes, a correction with enough time, and a late recovery that must be skipped. Check attempt count, conversation identity and time to first headers.
+- Test plain JSON and SSE with synthetic media. Compare attachment hashes separately from semantic accuracy. Inspect all generation metadata rows for effective model and schema, then check actual tool events. HTTP 200 alone proves neither isolation nor full ingestion.
+- Read [request routing and validation](service/openai/openai_adapter.go), [adaptive recovery](service/gemini/gemini_impl/adaptive.go), [shared stream transport](service/gemini/gemini_impl/stream.go), [model resolution](service/gemini/gemini_impl/gemini_impl.go), [ACP](service/gemini/gemini_impl/plain_acp.go) and [MCP](service/gemini/gemini_impl/prompt_mcp.go).
+
+Design history: [adaptive client tools](https://github.com/antiantiops/gemini-wrapper/commit/e8dbb14) and [custom-agent media and text routing](https://github.com/antiantiops/gemini-wrapper/commit/4ac3883).

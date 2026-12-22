@@ -1,5 +1,7 @@
 # Working on Gemini Wrapper
 
+See [WORKFLOW.md](WORKFLOW.md) for request routing diagrams, recovery timing and custom-agent boundaries.
+
 This Go service translates API requests into Antigravity CLI (`agy`) calls. Before changing request handling, trace the affected path through `handler/openai_handler.go`, `service/openai/openai_adapter.go` and `service/gemini/gemini_impl/`. Start with `buildPromptFromRequest` and `clientToolResponse`. Preserve routing, deadlines, retries and when the first response bytes are sent. Call out intentional contract changes before implementing them.
 
 ## Choose the path by request, not by model
