@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"gemini-wrapper/model"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 const askCacheBucket = "ask_cache"
 
 type GeminiService struct {
+	quota          quotaGate // One AGY profile per service/process.
 	mu             sync.Mutex
 	fallbackModels []string
 
@@ -68,11 +70,23 @@ type GeminiResponse struct {
 			} `json:"tokens"`
 		} `json:"models"`
 	} `json:"stats"`
-	Error *struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-		Code    int    `json:"code,omitempty"`
-	} `json:"error,omitempty"`
+	Error *geminiResponseError `json:"error,omitempty"`
+}
+
+type geminiResponseError struct {
+	Type    string          `json:"type"`
+	Message string          `json:"message"`
+	Code    int             `json:"code,omitempty"`
+	Raw     json.RawMessage `json:"-"`
+}
+
+func (e *geminiResponseError) UnmarshalJSON(data []byte) error {
+	type decoded geminiResponseError
+	if err := json.Unmarshal(data, (*decoded)(e)); err != nil {
+		return err
+	}
+	e.Raw = append(e.Raw[:0], data...)
+	return nil
 }
 
 func NewGeminiService() *GeminiService {
@@ -141,6 +155,10 @@ func (s *GeminiService) initDiskCache() error {
 func (s *GeminiService) Ask(question string, modelName string) (string, *model.GeminiStatus, error) {
 	question = strings.TrimSpace(question)
 	cacheKey := s.buildCacheKey(question, modelName)
+	// A cooldown probe must not be coalesced with another request or bypassed by an answer cache hit.
+	if s.quota.tracked(modelName) {
+		return s.askWithFallback(question, modelName)
+	}
 	if answer, status, ok := s.getCached(cacheKey); ok {
 		return answer, status, nil
 	}
@@ -186,6 +204,10 @@ func (s *GeminiService) askWithFallback(question string, modelName string) (stri
 		}
 
 		answer, status, err := s.askOnce(question, attemptModel)
+		var quota *QuotaError
+		if errors.As(err, &quota) {
+			return "", &model.GeminiStatus{HTTPStatus: http.StatusTooManyRequests, Code: "RESOURCE_EXHAUSTED", Message: quota.Error(), Model: attemptModel}, quota
+		}
 		// Treat jetski diagnostic prefix as upstream failure, never cache or return as model text.
 		if err == nil && isJetskiDiagnostic(answer) {
 			status, err = jetskiDiagnosticError(answer)
@@ -575,7 +597,7 @@ func resolveModelName(modelName string) (string, bool) {
 	return trimmed, true
 }
 
-func (s *GeminiService) askOnce(question string, modelName string) (string, *model.GeminiStatus, error) {
+func (s *GeminiService) askOnceRaw(question string, modelName string) (string, *model.GeminiStatus, error) {
 	// --print defaults to text; only unwrap legacy CLI envelopes.
 	//
 	// agy 1.1.x no longer reads the prompt from stdin when --print is given
@@ -591,7 +613,7 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		var final string
-		status, err := s.stream(ctx, question, modelName, func(ev StreamEvent) error {
+		status, err := s.streamRaw(ctx, question, modelName, func(ev StreamEvent) error {
 			if ev.Delta != "" {
 				final = ev.Delta
 			}
@@ -675,50 +697,46 @@ func (s *GeminiService) askOnce(question string, modelName string) (string, *mod
 	cmd.Env = plainEnv()
 
 	// Run command and capture output
-	output, err := cmd.CombinedOutput()
+	var stderr boundedWriter
+	stderr.max = 64 * 1024
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	outputStr := string(output)
 
 	if ctx.Err() == context.DeadlineExceeded {
-		return "", detectUpstreamStatus(outputStr, nil), fmt.Errorf("antigravity CLI (%s) timed out after %s", cliCommand, timeout)
+		return "", nil, fmt.Errorf("antigravity CLI (%s) timed out after %s", cliCommand, timeout)
 	}
-	status := detectUpstreamStatus(outputStr, nil)
+	response, ok := parseGeminiOutput(outputStr)
+	now := time.Now()
+	if quota := quotaFromError(stderr.b.String(), now); quota != nil {
+		return "", nil, quota
+	}
+	if ok && response.Error != nil {
+		if quota := quotaFromError(response.Error.Raw, now); quota != nil {
+			return "", nil, quota
+		}
+	}
+	if err != nil || isJetskiDiagnostic(outputStr) {
+		if quota := quotaFromError(outputStr, now); quota != nil {
+			return "", nil, quota
+		}
+	}
+	status := detectUpstreamStatus(&response)
 	if err != nil {
-		// Provide helpful error messages for common issues
-		if strings.Contains(outputStr, "ModelNotFoundError") || strings.Contains(outputStr, "not found") {
+		diagnostics := outputStr + "\n" + stderr.b.String()
+		if strings.Contains(diagnostics, "ModelNotFoundError") || strings.Contains(diagnostics, "not found") {
 			return "", status, fmt.Errorf("model not found: the model '%s' doesn't exist or isn't available in Antigravity", modelName)
 		}
-
-		if strings.Contains(outputStr, "authentication") || strings.Contains(outputStr, "auth") {
+		if strings.Contains(diagnostics, "authentication") || strings.Contains(diagnostics, "auth") {
 			return "", status, fmt.Errorf("authentication error: make sure ~/.gemini is mounted correctly and you're authenticated with Antigravity or Antigravity IDE")
 		}
-
-		response, ok := parseGeminiOutput(outputStr)
-		if ok {
-			status = detectUpstreamStatus(outputStr, &response)
-			if response.Error != nil {
-				answer := strings.TrimSpace(response.Response)
-				if status != nil && status.HTTPStatus == http.StatusTooManyRequests && answer != "" {
-					return answer, status, nil
-				}
-				return "", status, fmt.Errorf("antigravity error: %s - %s", response.Error.Type, response.Error.Message)
-			}
-
-			answer := strings.TrimSpace(response.Response)
-			if answer != "" {
-				return answer, status, nil
-			}
+		if !ok || response.Error == nil && strings.TrimSpace(response.Response) == "" {
+			return "", status, fmt.Errorf("failed to execute Antigravity CLI (%s): %w", cliCommand, err)
 		}
-
-		return "", status, fmt.Errorf("failed to execute Antigravity CLI (%s): %v (output: %s)", cliCommand, err, outputStr)
 	}
-
-	response, ok := parseGeminiOutput(outputStr)
 	if !ok {
-		// Plain text and model-generated JSON are both valid answers.
 		return strings.TrimSpace(outputStr), status, nil
 	}
-
-	status = detectUpstreamStatus(outputStr, &response)
 
 	// Check for errors in response
 	if response.Error != nil {
@@ -942,10 +960,7 @@ func isRetryableModelError(err error, status *model.GeminiStatus) bool {
 		strings.Contains(message, "quota")
 }
 
-func detectUpstreamStatus(outputStr string, response *GeminiResponse) *model.GeminiStatus {
-	if inferred := detectRateLimitStatus(outputStr); inferred != nil {
-		return inferred
-	}
+func detectUpstreamStatus(response *GeminiResponse) *model.GeminiStatus {
 
 	if response != nil && response.Error != nil {
 		status := &model.GeminiStatus{Message: response.Error.Message}
@@ -963,78 +978,6 @@ func detectUpstreamStatus(outputStr string, response *GeminiResponse) *model.Gem
 	}
 
 	return nil
-}
-
-func detectRateLimitStatus(outputStr string) *model.GeminiStatus {
-	lower := strings.ToLower(outputStr)
-
-	if strings.Contains(outputStr, "\"code\": 429") ||
-		strings.Contains(outputStr, "\"status\": 429") ||
-		strings.Contains(outputStr, "status 429") ||
-		strings.Contains(outputStr, "HTTP/1.1 429") ||
-		strings.Contains(outputStr, "HTTP/2 429") ||
-		strings.Contains(outputStr, "Too Many Requests") ||
-		strings.Contains(outputStr, "rateLimitExceeded") ||
-		strings.Contains(outputStr, "RESOURCE_EXHAUSTED") {
-		return &model.GeminiStatus{
-			HTTPStatus: http.StatusTooManyRequests,
-			Code:       "RESOURCE_EXHAUSTED",
-			Message:    "Upstream rate limited or model capacity exhausted",
-		}
-	}
-
-	// Require stronger contextual phrases to avoid classifying ordinary text as 429.
-	if strings.Contains(lower, "quota exceeded") ||
-		strings.Contains(lower, "exceeded quota") ||
-		strings.Contains(lower, "capacity exceeded") ||
-		strings.Contains(lower, "exceeded capacity") ||
-		strings.Contains(lower, "rate limit exceeded") {
-		return &model.GeminiStatus{
-			HTTPStatus: http.StatusTooManyRequests,
-			Code:       "RESOURCE_EXHAUSTED",
-			Message:    "Upstream rate limited or model capacity exhausted",
-		}
-	}
-
-	errorContext := strings.Contains(lower, "\"error\"") || strings.Contains(lower, "error:") || strings.Contains(lower, "\"headers\"")
-	if errorContext && hasAnyWord(lower, "quota", "capacity") && hasAnyWord(lower, "rate", "limit", "exceeded", "exhausted") {
-		return &model.GeminiStatus{
-			HTTPStatus: http.StatusTooManyRequests,
-			Code:       "RESOURCE_EXHAUSTED",
-			Message:    "Upstream rate limited or model capacity exhausted",
-		}
-	}
-
-	return nil
-}
-
-func hasAnyWord(input string, words ...string) bool {
-	if len(words) == 0 {
-		return false
-	}
-	set := map[string]struct{}{}
-	for _, token := range tokenizeLower(input) {
-		set[token] = struct{}{}
-	}
-	for _, w := range words {
-		if _, ok := set[strings.ToLower(strings.TrimSpace(w))]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func tokenizeLower(input string) []string {
-	normalized := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' {
-			return r
-		}
-		if r >= 'A' && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return ' '
-	}, input)
-	return strings.Fields(normalized)
 }
 
 func parseHTTPStatusFromCode(code string) (int, bool) {

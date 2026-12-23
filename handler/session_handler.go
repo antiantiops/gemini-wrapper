@@ -44,14 +44,17 @@ func (h *SessionHandler) Turn(c *echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "session not found"})
 	}
 
-	c.Response().Header().Set("Content-Type", "application/x-ndjson")
-	c.Response().WriteHeader(http.StatusOK)
+	started := false
 	writer := bufio.NewWriter(c.Response())
 
 	emit := func(event agy_session.Event) error {
 		line, err := json.Marshal(event)
 		if err != nil {
 			return err
+		}
+		if !started {
+			c.Response().Header().Set("Content-Type", "application/x-ndjson")
+			started = true
 		}
 		if _, err = writer.Write(append(line, '\n')); err != nil {
 			return err
@@ -61,6 +64,12 @@ func (h *SessionHandler) Turn(c *echo.Context) error {
 
 	ctx := c.Request().Context()
 	if err := h.manager.Turn(ctx, c.Param("id"), request.Content, emit); err != nil {
+		if !started {
+			status := quotaHTTPStatus(c, err)
+			if status == http.StatusTooManyRequests {
+				return c.JSON(status, map[string]string{"error": err.Error()})
+			}
+		}
 		return err
 	}
 	return nil

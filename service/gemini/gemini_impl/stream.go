@@ -6,12 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
+	"time"
 
 	"gemini-wrapper/model"
 )
@@ -81,7 +80,7 @@ func (s *GeminiService) StreamClientTools(ctx context.Context, question, modelNa
 	return s.stream(ctx, question, modelName, emit, true, "")
 }
 
-func (s *GeminiService) stream(ctx context.Context, question, modelName string, emit func(StreamEvent) error, clientTools bool, route string) (*model.GeminiStatus, error) {
+func (s *GeminiService) streamRaw(ctx context.Context, question, modelName string, emit func(StreamEvent) error, clientTools bool, route string) (*model.GeminiStatus, error) {
 	if strings.TrimSpace(question) == "" {
 		return nil, fmt.Errorf("question is required")
 	}
@@ -192,21 +191,11 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 	if err != nil {
 		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
+	stderrBuf := boundedWriter{max: 64 * 1024}
+	cmd.Stderr = &stderrBuf
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	var stderrBuf boundedWriter
-	stderrBuf.max = 64 * 1024
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(&stderrBuf, stderr)
-	}()
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), maxStreamRecordSize)
 	abort := func() {
@@ -214,22 +203,21 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 			_ = cmd.Cancel()
 		}
 		_ = cmd.Wait()
-		wg.Wait()
 	}
 	hasText := false
 	for scanner.Scan() {
 		event, err := parseAgyStreamEvent(scanner.Bytes())
 		if err != nil {
 			abort()
+			var quota *QuotaError
+			if errors.As(err, &quota) && quota.RetryAt.IsZero() {
+				if q := quotaFromError(stderrBuf.b.String(), time.Now()); q != nil {
+					return nil, q
+				}
+			}
 			return nil, err
 		}
-		if clientTools && event.Type == "result" {
-			r, _ := event.RawEvent["result"].(map[string]any)
-			if r["status"] == "ERROR" {
-				abort()
-				return nil, errUpstream
-			}
-		}
+
 		if filePath != "" {
 			// Filter only: native execution may already have started. Never forward intermediate data.
 			step, _ := event.RawEvent["step_update"].(map[string]any)
@@ -274,6 +262,12 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 				}
 			}
 		}
+		if isJetskiDiagnostic(event.Delta) {
+			if q := quotaFromError(event.Delta, time.Now()); q != nil {
+				abort()
+				return nil, q
+			}
+		}
 		if strings.TrimSpace(event.Delta) != "" {
 			hasText = true
 		}
@@ -294,7 +288,9 @@ func (s *GeminiService) stream(ctx context.Context, question, modelName string, 
 		return nil, err
 	}
 	err = cmd.Wait()
-	wg.Wait()
+	if qe := quotaFromError(stderrBuf.b.String(), time.Now()); qe != nil {
+		return nil, qe
+	}
 	if err != nil {
 		if filePath != "" {
 			return nil, fmt.Errorf("AGY file transport failed: %w", err)
@@ -339,6 +335,9 @@ func parseAgyStreamEvent(line []byte) (StreamEvent, error) {
 	}
 	if result, ok := raw["result"].(map[string]interface{}); ok {
 		if state, _ := result["status"].(string); strings.EqualFold(state, "ERROR") || strings.EqualFold(state, "FAILED") {
+			if q := quotaResult(raw); q != nil {
+				return event, q
+			}
 			return event, fmt.Errorf("antigravity returned %s", state)
 		}
 	}

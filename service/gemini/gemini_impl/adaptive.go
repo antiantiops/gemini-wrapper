@@ -79,6 +79,10 @@ func allowed(key string, remaining, estimate time.Duration, first bool) bool {
 	return first || remaining > estimate+time.Second
 }
 func record(key, route string, elapsed time.Duration, err error) {
+	var quota *QuotaError
+	if errors.As(err, &quota) {
+		return
+	}
 	health.Lock()
 	if len(health.data) >= 512 && health.data[key] == nil {
 		for k := range health.data {
@@ -173,7 +177,7 @@ func privateProcess(cmd *exec.Cmd) {
 	}
 	cmd.WaitDelay = time.Second
 }
-func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name string) (answer string, status *model.GeminiStatus, err error) {
+func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, name string) (answer string, status *model.GeminiStatus, err error) {
 	if ctx.Err() != nil {
 		return "", nil, ctx.Err()
 	}
@@ -254,7 +258,7 @@ func (s *GeminiService) ClientTurn(ctx context.Context, t *ToolSession, q, name 
 	}()
 	if route == "argv" || route == "mcp" {
 		var b strings.Builder
-		status, err = s.stream(ctx, q, name, func(ev StreamEvent) error {
+		status, err = s.streamRaw(ctx, q, name, func(ev StreamEvent) error {
 			if step, _ := ev.RawEvent["step_update"].(map[string]any); step["step_type"] == "tool" || step["tool_info"] != nil {
 				return ErrPromptFileViolation
 			}
@@ -397,6 +401,10 @@ func (t *ToolSession) receive(first bool) (string, *model.GeminiStatus, error) {
 	for t.scan.Scan() {
 		ev, err := parseAgyStreamEvent(t.scan.Bytes())
 		if err != nil {
+			var quota *QuotaError
+			if errors.As(err, &quota) {
+				return "", nil, quota
+			}
 			return "", nil, errUpstream
 		}
 		step, _ := ev.RawEvent["step_update"].(map[string]any)

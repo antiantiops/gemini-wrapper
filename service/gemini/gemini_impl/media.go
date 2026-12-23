@@ -88,7 +88,7 @@ func (s *GeminiService) mediaResume(ctx context.Context, t *ToolSession, key, pr
 	return err
 }
 
-func (s *GeminiService) MediaTurn(ctx context.Context, t *ToolSession, q, name string, paths []string, emit func(StreamEvent) error) error {
+func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, name string, paths []string, emit func(StreamEvent) error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -218,6 +218,10 @@ func (s *GeminiService) MediaTurn(ctx context.Context, t *ToolSession, q, name s
 		return nil
 	}
 
+	var quota *QuotaError
+	if errors.As(acpErr, &quota) {
+		return quota
+	}
 	recErr := acpErr
 	if wasCutOff && errors.Is(acpErr, context.Canceled) {
 		recErr = context.DeadlineExceeded

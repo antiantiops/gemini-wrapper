@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"errors"
 	"gemini-wrapper/model"
 	"gemini-wrapper/service/gemini/gemini_impl"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/labstack/echo/v5"
 )
@@ -35,7 +37,7 @@ func (g *AntigravityHandler) HandleAsk(c *echo.Context) error {
 
 	answer, status, err := g.service.Ask(req.Question, req.Model)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, model.AskResponse{Error: err.Error(), Status: status})
+		return c.JSON(quotaHTTPStatus(c, err), model.AskResponse{Error: err.Error(), Status: status})
 	}
 
 	return c.JSON(http.StatusOK, model.AskResponse{Answer: answer, Status: status})
@@ -86,10 +88,11 @@ func (g *AntigravityHandler) HandleGeminiAPI(c *echo.Context) error {
 
 	answer, status, err := g.service.Ask(question, modelName)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]interface{}{
+		httpStatus := quotaHTTPStatus(c, err)
+		return c.JSON(httpStatus, map[string]interface{}{
 			"error": map[string]interface{}{
 				"message": err.Error(),
-				"code":    500,
+				"code":    httpStatus,
 			},
 		})
 	}
@@ -126,4 +129,13 @@ func (g *AntigravityHandler) HandleGeminiAPI(c *echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, response)
+}
+
+func quotaHTTPStatus(c *echo.Context, err error) int {
+	var quota *gemini_impl.QuotaError
+	if errors.As(err, &quota) {
+		c.Response().Header().Set("Retry-After", quota.RetryAfter(time.Now()))
+		return http.StatusTooManyRequests
+	}
+	return http.StatusInternalServerError
 }

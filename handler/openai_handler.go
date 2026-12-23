@@ -250,32 +250,46 @@ func (h *OpenAIHandler) streamResponse(c *echo.Context, req model.OpenAIResponse
 	if req.Model == "" {
 		req.Model = "antigravity-default"
 	}
-	r.Header().Set(echo.HeaderContentType, "text/event-stream")
-	r.Header().Set("Cache-Control", "no-cache")
-	r.Header().Set("Connection", "keep-alive")
-	r.WriteHeader(http.StatusOK)
 	writeEvent := responseWriter(r, flusher)
 	responseID := fmt.Sprintf("resp-%d", time.Now().UnixNano())
 	itemID := fmt.Sprintf("msg-%d", time.Now().UnixNano())
 	response := map[string]interface{}{"id": responseID, "object": "response", "status": "in_progress", "model": req.Model}
 	item := map[string]interface{}{"id": itemID, "type": "message", "role": "assistant", "status": "in_progress", "content": []interface{}{}}
-	if err := writeEvent("response.created", map[string]interface{}{"type": "response.created", "response": response}); err != nil {
-		return err
-	}
-	if err := writeEvent("response.in_progress", map[string]interface{}{"type": "response.in_progress", "response": response}); err != nil {
-		return err
-	}
-	if err := writeEvent("response.output_item.added", map[string]interface{}{"type": "response.output_item.added", "output_index": 0, "item": item}); err != nil {
-		return err
-	}
 	contentPart := map[string]interface{}{"type": "output_text", "text": "", "annotations": []interface{}{}}
-	if err := writeEvent("response.content_part.added", map[string]interface{}{"type": "response.content_part.added", "item_id": itemID, "output_index": 0, "content_index": 0, "part": contentPart}); err != nil {
-		return err
+	started := false
+	start := func() error {
+		if started {
+			return nil
+		}
+		started = true
+		r.Header().Set(echo.HeaderContentType, "text/event-stream")
+		r.Header().Set("Cache-Control", "no-cache")
+		r.Header().Set("Connection", "keep-alive")
+		r.WriteHeader(http.StatusOK)
+		if err := writeEvent("response.created", map[string]interface{}{"type": "response.created", "response": response}); err != nil {
+			return err
+		}
+		if err := writeEvent("response.in_progress", map[string]interface{}{"type": "response.in_progress", "response": response}); err != nil {
+			return err
+		}
+		if err := writeEvent("response.output_item.added", map[string]interface{}{"type": "response.output_item.added", "output_index": 0, "item": item}); err != nil {
+			return err
+		}
+		if err := writeEvent("response.content_part.added", map[string]interface{}{"type": "response.content_part.added", "item_id": itemID, "output_index": 0, "content_index": 0, "part": contentPart}); err != nil {
+			return err
+		}
+		return nil
 	}
 	resp, err := h.service.StreamResponse(c.Request().Context(), req, func(delta string) error {
+		if err := start(); err != nil {
+			return err
+		}
 		return writeEvent("response.output_text.delta", map[string]interface{}{"type": "response.output_text.delta", "item_id": itemID, "output_index": 0, "content_index": 0, "delta": delta})
 	})
 	if err != nil {
+		if !started {
+			return writeOpenAIError(c, err)
+		}
 		errPayload := map[string]interface{}{
 			"type":    "error",
 			"code":    "stream_error",
@@ -292,6 +306,9 @@ func (h *OpenAIHandler) streamResponse(c *echo.Context, req model.OpenAIResponse
 		}
 		_, err := fmt.Fprint(r, "data: [DONE]\n\n")
 		flusher.Flush()
+		return err
+	}
+	if err := start(); err != nil {
 		return err
 	}
 	if err := writeEvent("response.output_text.done", map[string]interface{}{"type": "response.output_text.done", "item_id": itemID, "output_index": 0, "content_index": 0, "text": resp.OutputText}); err != nil {
@@ -320,6 +337,11 @@ func writeOpenAIError(c *echo.Context, err error) error {
 		status := apiErr.HTTPStatus
 		if status <= 0 {
 			status = http.StatusInternalServerError
+		}
+		if status == http.StatusTooManyRequests {
+			if retry := apiErr.RetryAfter(time.Now()); retry != "" {
+				c.Response().Header().Set("Retry-After", retry)
+			}
 		}
 		errType := apiErr.Type
 		if errType == "" {

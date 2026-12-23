@@ -3,6 +3,8 @@ package openai
 import (
 	"context"
 	"gemini-wrapper/model"
+	"gemini-wrapper/service/gemini/gemini_impl"
+	"time"
 )
 
 type Service interface {
@@ -19,6 +21,7 @@ type APIError struct {
 	Type       string
 	Code       string
 	Message    string
+	RetryAt    time.Time
 }
 
 func (e *APIError) Error() string {
@@ -26,4 +29,8 @@ func (e *APIError) Error() string {
 		return ""
 	}
 	return e.Message
+}
+
+func (e *APIError) RetryAfter(now time.Time) string {
+	return (&gemini_impl.QuotaError{RetryAt: e.RetryAt}).RetryAfter(now)
 }

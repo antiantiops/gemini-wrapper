@@ -40,7 +40,7 @@ func main() {
 	openAIAdapter := openai.NewAntigravityAdapter(geminiService)
 	openAIHandler := handler.NewOpenAIHandler(openAIAdapter)
 
-	sessionManager := agy_session.NewManager()
+	sessionManager := agy_session.NewManagerWithQuota(geminiService)
 	defer sessionManager.CloseAll()
 
 	api := &router.API{

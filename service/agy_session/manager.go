@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gemini-wrapper/service/gemini/gemini_impl"
 	"io"
 	"os"
 	"os/exec"
@@ -25,6 +26,7 @@ type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	newCmd   CommandFactory
+	quota    *gemini_impl.GeminiService
 }
 
 type session struct {
@@ -36,6 +38,12 @@ type session struct {
 }
 
 func NewManager() *Manager { return NewManagerWithFactory(defaultCommand) }
+
+func NewManagerWithQuota(quota *gemini_impl.GeminiService) *Manager {
+	m := NewManager()
+	m.quota = quota
+	return m
+}
 
 func NewManagerWithFactory(factory CommandFactory) *Manager {
 	return &Manager{sessions: map[string]*session{}, newCmd: factory}
@@ -113,7 +121,23 @@ func (m *Manager) Turn(ctx context.Context, id, content string, emit func(Event)
 	if s == nil {
 		return ErrNotFound
 	}
-	err := s.turn(ctx, content, emit)
+	s.mu.Lock()
+	run := func() error { return s.turn(ctx, content, emit) }
+	var err error
+	if ctx.Err() != nil {
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+	if m.quota == nil {
+		err = run()
+	} else {
+		err = m.quota.RunQuotaTurn("", run)
+	}
+	s.mu.Unlock()
+	var quota *gemini_impl.QuotaError
+	if errors.As(err, &quota) {
+		return err
+	}
 	if err != nil {
 		// If turn aborted, client disconnected, context canceled, or read failed,
 		// the scanner stream is desynchronized or process died. Purge session.
@@ -178,9 +202,6 @@ func (s *session) turn(ctx context.Context, content string, emit func(Event) err
 	if content == "" {
 		return errors.New("content is required")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	request := map[string]any{"event": "user", "message": map[string]string{"role": "user", "content": content}}
 	encoded, err := json.Marshal(request)
 	if err != nil {
@@ -203,6 +224,9 @@ func (s *session) turn(ctx context.Context, content string, emit func(Event) err
 		case res := <-readCh:
 			if res.err != nil {
 				return res.err
+			}
+			if err := gemini_impl.SessionQuotaError(res.event); err != nil {
+				return err
 			}
 			if err := emit(res.event); err != nil {
 				return err

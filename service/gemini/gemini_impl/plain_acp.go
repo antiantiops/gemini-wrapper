@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -118,7 +119,9 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 		_ = stdin.Close()
 		return errors.New("acp: failed to open stdout pipe")
 	}
-	cmd.Stderr = io.Discard
+	var stderr boundedWriter
+	stderr.max = 64 * 1024
+	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
@@ -192,6 +195,12 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 			}
 			// Reject any JSON-RPC error payload.
 			if len(bytes.TrimSpace(env.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(env.Error), []byte("null")) {
+				var gotID int
+				if env.Method == "" && hasID && json.Unmarshal(env.ID, &gotID) == nil && gotID == expectedID && expectedID == acpIDSessionPrompt {
+					if q := quotaFromError(env.Error, time.Now()); q != nil {
+						return nil, q
+					}
+				}
 				return nil, errors.New("acp: rpc error response")
 			}
 
@@ -212,6 +221,11 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 							continue
 						}
 						if upd.Update.Content.Type == "text" && upd.Update.Content.Text != "" {
+							if isJetskiDiagnostic(upd.Update.Content.Text) {
+								if q := quotaFromError(upd.Update.Content.Text, time.Now()); q != nil {
+									return nil, q
+								}
+							}
 							emitted = true
 							if emit != nil {
 								if err := emit(StreamEvent{Type: "delta", Delta: upd.Update.Content.Text}); err != nil {
@@ -308,6 +322,13 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 	}
 	promptResRaw, err := waitResp(acpIDSessionPrompt, sessionID, true)
 	if err != nil {
+		_ = closeProcess(true)
+		var quota *QuotaError
+		if !errors.As(err, &quota) || quota.RetryAt.IsZero() {
+			if q := quotaFromError(stderr.b.String(), time.Now()); q != nil {
+				return q
+			}
+		}
 		return err
 	}
 	var promptRes acpPromptResult
@@ -316,6 +337,9 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 		return errors.New("acp: malformed prompt result")
 	}
 	if promptRes.StopReason != "end_turn" {
+		if q := quotaFromError(promptResRaw, time.Now()); q != nil {
+			return q
+		}
 		return errors.New("acp: unexpected stop reason")
 	}
 	if !emitted {

@@ -681,10 +681,10 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 
 func chatBackendError(err error, status *model.GeminiStatus) error {
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &APIError{504, "server_error", "deadline_exceeded", "Request budget exhausted"}
+		return &APIError{HTTPStatus: 504, Type: "server_error", Code: "deadline_exceeded", Message: "Request budget exhausted"}
 	}
 	if errors.Is(err, gemini_impl.ErrTransportUnavailable) {
-		return &APIError{503, "server_error", "transport_unavailable", "No healthy transport within budget"}
+		return &APIError{HTTPStatus: 503, Type: "server_error", Code: "transport_unavailable", Message: "No healthy transport within budget"}
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
@@ -929,6 +929,10 @@ func convertAntigravityError(err error, status *model.GeminiStatus) error {
 		return nil
 	}
 
+	var quota *gemini_impl.QuotaError
+	if errors.As(err, &quota) {
+		return &APIError{HTTPStatus: 429, Type: "rate_limit_error", Code: "resource_exhausted", Message: "Upstream quota temporarily unavailable", RetryAt: quota.RetryAt}
+	}
 	httpStatus := 500
 	errType := "server_error"
 	errCode := "antigravity_error"
