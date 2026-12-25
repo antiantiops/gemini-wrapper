@@ -560,8 +560,6 @@ var errNativeTool = errors.New("AGY attempted to use a native tool instead of re
 
 // Both chat paths buffer output and reject native tool events before exposing it.
 func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, modelName string, tools []model.OpenAITool, tc toolChoiceConfig, paths []string) (string, *model.GeminiStatus, []model.OpenAIToolCall, error) {
-	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
-	defer cancel()
 	var session gemini_impl.ToolSession
 	defer session.Close()
 	tokenBySpelling := make(map[string]string)
@@ -581,8 +579,20 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		}
 		return answer
 	}
+	if tc.mode == "none" {
+		prompt = "Answer only in plain text. Do not use tools or perform actions.\n" + prompt
+	}
+	question := mask(prompt)
+	budget := 55 * time.Second
+	if _, ok := a.geminiService.(*gemini_impl.GeminiService); ok && len(paths) == 0 {
+		if route, selected, skip := gemini_impl.ClientToolPolicy(len(question)); selected != 0 {
+			session.PinClientToolPolicy(route, skip)
+			budget = selected
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	ask := func(question string) (string, *model.GeminiStatus, error) {
-		question = mask(question)
 		slog.Info("request_prompt", "bytes", len(question), "tools", len(tools), "masked", strings.Count(question, "[MASK_"))
 		if backend, ok := a.geminiService.(*gemini_impl.GeminiService); ok {
 			if len(paths) > 0 {
@@ -617,10 +627,6 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		})
 		return answer.String(), status, err
 	}
-	if tc.mode == "none" {
-		prompt = "Answer only in plain text. Do not use tools or perform actions.\n" + prompt
-	}
-	question := prompt
 	strictRetry := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -641,7 +647,7 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 			if attempt == 1 || session.Attempts() >= 2 {
 				return "", status, nil, &APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "AGY returned empty output after one retry"}
 			}
-			question = prompt + "\n\n[CORRECTIVE RETRY]: Your previous response was empty. Return a nonempty response following the original tool choice. Do not use AGY built-in tools or execute commands locally. If a client tool is needed, return only its declared tool_calls JSON envelope; otherwise answer normally if allowed by tool_choice."
+			question = mask(prompt + "\n\n[CORRECTIVE RETRY]: Your previous response was empty. Return a nonempty response following the original tool choice. Do not use AGY built-in tools or execute commands locally. If a client tool is needed, return only its declared tool_calls JSON envelope; otherwise answer normally if allowed by tool_choice.")
 			continue
 		}
 		calls, ok := parseToolCalls(answer)
@@ -671,9 +677,9 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 			return "", status, nil, invalidToolCallError(err)
 		}
 		strictRetry = tc.mode != "none"
-		question = correctiveToolRetryPrompt(prompt, err)
+		question = mask(correctiveToolRetryPrompt(prompt, err))
 		if !strictRetry {
-			question = prompt + "\n\n[CORRECTIVE RETRY]: Only plain text, no tools."
+			question = mask(prompt + "\n\n[CORRECTIVE RETRY]: Only plain text, no tools.")
 		}
 	}
 	panic("unreachable")

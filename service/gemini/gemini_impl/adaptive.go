@@ -34,6 +34,23 @@ const argvLimit = 100 * 1024
 const plainFileLimit = 128 * 1024
 const readWindow = 46080 // AGY 1.6.1 ByteOffset window, reject gaps on version changes.
 
+const ClientToolSizePolicyEnv = "ANTIGRAVITY_CLIENT_TOOL_SIZE_POLICY"
+
+// ClientToolPolicy pins routing from initial masked prompt byte size.
+func ClientToolPolicy(size int) (route string, budget time.Duration, noEstimate bool) {
+	if !parseEnvBool(ClientToolSizePolicyEnv, false) {
+		return "", 0, false
+	}
+	switch {
+	case size > 250*1024:
+		return "file", 300 * time.Second, true
+	case size > 100*1024:
+		return "mcp", 55 * time.Second, true
+	default:
+		return "", 55 * time.Second, false
+	}
+}
+
 type history struct {
 	times                                        []time.Duration
 	failures                                     int
@@ -132,10 +149,16 @@ type ToolSession struct {
 	size, attempt                int
 	start                        time.Time
 	valid, retryViolation, plain bool
+	policyRoute                  string
+	policyNoEstimate             bool
 }
 
 func (t *ToolSession) Attempts() int { return t.attempt }
 func (t *ToolSession) Validated()    { t.valid = true }
+func (t *ToolSession) PinClientToolPolicy(route string, noEstimate bool) {
+	t.policyRoute = route
+	t.policyNoEstimate = noEstimate
+}
 func (t *ToolSession) stop() {
 	if t.cmd == nil {
 		return
@@ -193,11 +216,17 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 		t.size = len(q)
 		t.model = name
 		t.start = start
-		route = "argv"
-		if t.size > argvLimit || !allowed(keyFor(name, route, t.size), remaining, 0, true) {
+		route = t.policyRoute
+		if route == "file" && !t.plain {
+			return "", nil, errors.New("large client-tool prompt requires ANTIGRAVITY_PLAIN_AGENT=1")
+		}
+		if route == "" {
+			route = "argv"
+		}
+		if route == "argv" && (t.size > argvLimit || !allowed(keyFor(name, route, t.size), remaining, 0, true)) {
 			route = "file"
 		}
-		if route == "file" && (t.plain && t.size > plainFileLimit || !allowed(keyFor(name, route, t.size), remaining, 0, true)) {
+		if route == "file" && (t.policyRoute != "file" && t.plain && t.size > plainFileLimit || !t.policyNoEstimate && !allowed(keyFor(name, route, t.size), remaining, 0, true)) {
 			route = "mcp"
 		}
 	}
@@ -206,13 +235,16 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 	if route == "argv" && len(q) > argvLimit {
 		route = "file"
 	}
+	if t.attempt > 0 && t.policyRoute != "" && route != "resume" && route != "stdin" {
+		route = t.policyRoute
+	}
 	if route == "" {
 		route = "argv"
 		if len(q) > argvLimit {
 			route = "file"
 		}
 	}
-	if t.plain && route == "file" && len(q) > plainFileLimit {
+	if t.plain && route == "file" && len(q) > plainFileLimit && t.policyRoute != "file" {
 		route = "mcp"
 	}
 	estimate := map[string]time.Duration{"argv": 5, "file": 38, "stdin": 10, "resume": 21}[route] * time.Second
@@ -228,7 +260,7 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 	}
 	key := keyFor(name, route, t.size)
 	slog.Info("budget", "mode", route, "attempt", t.attempt, "remaining_ms", remaining.Milliseconds(), "estimate_ms", estimate.Milliseconds())
-	if !allowed(key, remaining, estimate, t.attempt == 1 && route != "mcp") {
+	if !t.policyNoEstimate && !allowed(key, remaining, estimate, t.attempt == 1 && route != "mcp") {
 		return "", nil, ErrTransportUnavailable
 	}
 	defer func() {
@@ -248,7 +280,7 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 		case route == "argv" && errors.Is(err, syscall.E2BIG):
 			t.next = "file"
 			err = ErrTransportRetry
-		case route == "file" && errors.Is(err, errFileSetup):
+		case route == "file" && errors.Is(err, errFileSetup) && t.policyRoute != "file":
 			t.next = "mcp"
 			err = ErrTransportRetry
 		case errors.Is(err, ErrPromptFileViolation):
@@ -336,7 +368,7 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 		t.stop()
 		route = "resume"
 		key = keyFor(name, route, t.size)
-		if !allowed(key, time.Until(deadline), min(21*time.Second, max(5*time.Second, 2*time.Since(t.start))), false) {
+		if !t.policyNoEstimate && !allowed(key, time.Until(deadline), min(21*time.Second, max(5*time.Second, 2*time.Since(t.start))), false) {
 			return "", nil, ErrTransportUnavailable
 		}
 		if err = t.launch(ctx, true); err != nil {
