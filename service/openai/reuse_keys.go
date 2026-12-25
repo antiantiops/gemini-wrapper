@@ -135,7 +135,7 @@ func (a *AntigravityAdapter) planReuse(ctx context.Context, req model.OpenAIChat
 	p.continuation = c
 	return p
 }
-func (a *AntigravityAdapter) remember(p reusePlan, req model.OpenAIChatCompletionRequest, id string, calls []model.OpenAIToolCall) {
+func (a *AntigravityAdapter) remember(p reusePlan, req model.OpenAIChatCompletionRequest, id string, calls []model.OpenAIToolCall, t *gemini_impl.ToolSession) {
 	if id == "" || len(p.masks) > 128 {
 		return
 	}
@@ -147,14 +147,14 @@ func (a *AntigravityAdapter) remember(p reusePlan, req model.OpenAIChatCompletio
 	req.Messages = append(req.Messages[:len(req.Messages):len(req.Messages)], model.OpenAIChatMessage{Role: "assistant", ToolCalls: calls})
 	keys, ok := reuseKeys(p.scope, req)
 	if ok {
-		a.reuse.put(keys[len(keys)-1], continuation{id: id, masks: p.masks})
+		a.reuse.put(keys[len(keys)-1], continuation{id: id, masks: p.masks, warm: t.Park()})
 	}
 }
 func (p reusePlan) resume(ctx context.Context, b *gemini_impl.GeminiService, t *gemini_impl.ToolSession, q, name string, paths []string) (string, *model.GeminiStatus, error) {
 	start := time.Now()
 	child, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	answer, err := b.ResumeDelta(child, t, p.id, q, name, paths)
+	answer, err := b.ResumeWarmDelta(child, t, p.id, q, name, paths, p.warm)
 	slog.Info("reuse_delta", "bytes", len(q), "media", len(paths) > 0, "elapsed_ms", time.Since(start).Milliseconds(), "ok", err == nil)
 	return answer, nil, err
 }

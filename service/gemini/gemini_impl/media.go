@@ -206,7 +206,7 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 
 	var id string
 	acpStart := time.Now()
-	acpErr := runACPSession(acpCtx, q, name, paths, wrappedEmit, &id, "", t.RecoveryOnly)
+	acpErr := runACPSession(acpCtx, q, name, paths, wrappedEmit, &id, "", t)
 	if timer != nil {
 		timer.Stop()
 	}

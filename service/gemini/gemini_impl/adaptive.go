@@ -137,9 +137,10 @@ func record(key, route string, elapsed time.Duration, err error) {
 	slog.Info("transport", "mode", route, "ms", elapsed.Milliseconds(), "ok", err == nil, "success", ok, "transport_failures", failed, "requests", total, "timeouts", to, "violations", viol, "p50_ms", p50.Milliseconds(), "p95_ms", p95.Milliseconds())
 }
 
-// ToolSession belongs to exactly one buffered HTTP request. No process pool, no --continue.
+// ToolSession belongs to exactly one buffered HTTP request. Only the validated process may outlive it.
 type ToolSession struct {
 	RecoveryOnly                 bool // Full replay after a failed cross-request resume.
+	KeepWarm                     bool // Eligible for single-use process retention.
 	cmd                          *exec.Cmd
 	in                           io.WriteCloser
 	scan                         *bufio.Scanner
@@ -147,6 +148,9 @@ type ToolSession struct {
 	size, attempt                int
 	start                        time.Time
 	valid, retryViolation, plain bool
+	acpNext                      int
+	acpStderr                    *boundedWriter
+	unbind                       func()
 	policyRoute                  string
 	policyNoEstimate             bool
 }
@@ -157,7 +161,29 @@ func (t *ToolSession) PinClientToolPolicy(route string, noEstimate bool) {
 	t.policyRoute = route
 	t.policyNoEstimate = noEstimate
 }
+func (t *ToolSession) bind(ctx context.Context) {
+	cmd := t.cmd
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = cmd.Cancel()
+		close(done)
+	})
+	t.unbind = func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+func (t *ToolSession) detach() {
+	if t.unbind != nil {
+		t.unbind()
+		t.unbind = nil
+	}
+}
 func (t *ToolSession) stop() {
+	t.detach()
+	t.acpNext = 0
+	t.acpStderr = nil
 	if t.cmd == nil {
 		return
 	}
@@ -482,7 +508,11 @@ func (t *ToolSession) launch(ctx context.Context, resume bool) error {
 	if m, ok := resolveModelName(t.model); ok {
 		args = append(args, "--model", m)
 	}
-	cmd := exec.CommandContext(ctx, cli, args...)
+	processCtx := ctx
+	if t.KeepWarm && t.plain {
+		processCtx = context.Background()
+	}
+	cmd := exec.CommandContext(processCtx, cli, args...)
 	cmd.Dir = t.dir
 	if t.plain {
 		cmd.Env = plainEnv()
@@ -505,6 +535,9 @@ func (t *ToolSession) launch(ctx context.Context, resume bool) error {
 		return err
 	}
 	t.cmd = cmd
+	if t.KeepWarm && t.plain {
+		t.bind(ctx)
+	}
 	t.in = in
 	t.scan = bufio.NewScanner(out)
 	t.scan.Buffer(make([]byte, 65536), maxStreamRecordSize)

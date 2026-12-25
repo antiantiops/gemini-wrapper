@@ -565,6 +565,8 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 	var session gemini_impl.ToolSession
 	defer session.Close()
 	plan := a.planReuse(ctx, req, len(prompt))
+	session.KeepWarm = plan.enabled
+	defer plan.warm.Discard()
 	tokenBySpelling := plan.masks
 	mask := func(question string) string {
 		return regexp.MustCompile(`(?i)open[ _-]*claw|harness|gemini[ _-]*wrapper`).ReplaceAllStringFunc(question, func(spelling string) string {
@@ -700,7 +702,7 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		if err == nil {
 			session.Validated()
 			if plan.enabled && len(calls) > 0 && attempt == 0 {
-				a.remember(plan, req, session.ContinuationID(paths), calls)
+				a.remember(plan, req, session.ContinuationID(paths), calls, &session)
 			}
 			return answer, status, calls, nil
 		}

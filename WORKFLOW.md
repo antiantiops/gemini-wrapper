@@ -94,7 +94,7 @@ sequenceDiagram
         W->>A: Stop ACP, resume same session via restricted CLI stdin
         A-->>W: Checked terminal result
     end
-    W->>W: Close process and clean request workspace
+    W->>W: Park eligible process or close and clean workspace
 ```
 
 ## 3. What is shared and what stays separate?
@@ -120,7 +120,7 @@ Known model aliases are normalized. Other model IDs pass through to AGY. An empt
 Design history: [adaptive client tools](https://github.com/antiantiops/gemini-wrapper/commit/e8dbb14) and [custom-agent media and text routing](https://github.com/antiantiops/gemini-wrapper/commit/4ac3883).
 
 ## Long tool continuations (Phase 1)
-Authenticated Chat Completions only, explicit model, prompt before masking >250 KiB text or >128 KiB media. Reuse is automatic for eligible requests. No process pool. Each adapter holds up to 256 single-use entries for 10 minutes. No raw prompts or attachments in this index. The AGY profile remains local to that wrapper; restart the wrapper when changing upstream accounts. Existing AGY conversation storage is separate from index expiry.
+Authenticated Chat Completions only, explicit model, prompt before masking >250 KiB text or >128 KiB media. Reuse is automatic for eligible requests. Each adapter holds up to 256 single-use entries for 10 minutes. No raw prompts or attachments in this index. The AGY profile remains local to that wrapper; restart the wrapper when changing upstream accounts. Existing AGY conversation storage is separate from index expiry.
 
 Clients must echo opaque `call_gw_` IDs and matching history. The IDs plus the full authenticated prefix act as a continuation capability, not proof of human identity behind a shared key. Never log or share histories between users. Check the last eight eligible prefixes, longest first; only complete assistant/tool cycles may follow. Recheck ordered uploaded bytes for ACP. Changed tools, missing IDs, compaction or incompatible history require fresh input. Replay from a different wrapper can include complete intervening tool cycles. Only validated first-attempt tool replies seed entries.
 
@@ -128,3 +128,8 @@ CLI resumes by explicit conversation ID, ACP via session/load, then sends at mos
 
 ## Adaptive ingestion (Phase 3)
 For full multi-turn CLI and ACP inputs on `gemini-4-neon-high`, start with 124 KiB payloads and consider 150 then 160 KiB only when the estimated number of ACKs falls. Keep 124 KiB through 248 KiB of input, for other models, and on full recovery. UTF-8 boundaries can add a segment; `ingest_plan` reports the actual count and payload cap in bytes, excluding the framing line. ACP estimates use text before attachment relabeling. The 128 KiB single-turn and resume limits and the 8 KiB MCP reader are unchanged. No replay of partially acknowledged segments. The 160 KiB ceiling is empirical (AGY 1.6.4), not a guaranteed upstream limit. Recheck markers and truncation when changing model or CLI version.
+
+## Warm processes (Phase 2)
+After validation, the same single-use Phase 1 entry may hold its sandboxed AGY process for 60 seconds. Each wrapper keeps at most four idle processes, not a limit on in-flight requests. No generic process checkout. Same history, scope, model, transport, conversation and attachment checks apply. The staged text prompt is removed before parking. AGY can still hold history in memory and its own storage. Expiry, eviction and rejection release the process and private workspace.
+
+A warm hit sends only the delta over existing stdin (`warm-cli`) or the next numbered `session/prompt` (`warm-acp`). When no process is available before dispatch, use Phase 1 (`delta-cli` or `delta-acp`). After dispatch do not replay a delta on the same conversation; existing single full recovery and quota/cancellation/boundary exclusions apply. A warm hit does not guarantee model cache reuse.

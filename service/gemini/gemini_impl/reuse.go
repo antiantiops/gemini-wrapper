@@ -19,6 +19,10 @@ func (t *ToolSession) ContinuationID(paths []string) string {
 }
 
 func (s *GeminiService) ResumeDelta(ctx context.Context, t *ToolSession, id, q, name string, paths []string) (string, error) {
+	return s.ResumeWarmDelta(ctx, t, id, q, name, paths, nil)
+}
+
+func (s *GeminiService) ResumeWarmDelta(ctx context.Context, t *ToolSession, id, q, name string, paths []string, h *WarmHandle) (string, error) {
 	if !conversationID.MatchString(id) || !plainAgentEnabled() || q == "" || len(q) > ingestLimit {
 		return "", errors.New("invalid continuation request")
 	}
@@ -27,6 +31,16 @@ func (s *GeminiService) ResumeDelta(ctx context.Context, t *ToolSession, id, q, 
 	}
 	if len(paths) > 0 && !mediaReady(id, paths) {
 		return "", errors.New("continuation media unavailable")
+	}
+
+	w := h.take()
+	if w != nil && (!t.KeepWarm || w.id != id || w.model != name || (w.acpNext != 0) != (len(paths) > 0)) {
+		w.reset()
+		return "", ErrPromptFileViolation
+	}
+	if w != nil {
+		*t = *w
+		t.KeepWarm = true
 	}
 
 	t.plain = true
@@ -40,6 +54,13 @@ func (s *GeminiService) ResumeDelta(ctx context.Context, t *ToolSession, id, q, 
 	if len(paths) > 0 {
 		route = "delta-acp"
 	}
+	if w != nil {
+		if len(paths) > 0 {
+			route = "warm-acp"
+		} else {
+			route = "warm-cli"
+		}
+	}
 	key := keyFor(name, route, len(q))
 	deadline, _ := ctx.Deadline()
 	if !allowed(key, time.Until(deadline), 0, true) {
@@ -47,24 +68,30 @@ func (s *GeminiService) ResumeDelta(ctx context.Context, t *ToolSession, id, q, 
 	}
 	var answer string
 	err := s.RunQuotaTurn(name, func() error {
+		defer t.detach()
 		if len(paths) > 0 {
 			var buf strings.Builder
-			err := runACPSession(ctx, q, name, nil, func(ev StreamEvent) error { buf.WriteString(ev.Delta); return nil }, nil, id, false)
+			err := runACPSession(ctx, q, name, nil, func(ev StreamEvent) error { buf.WriteString(ev.Delta); return nil }, nil, id, t)
 			answer = buf.String()
 			return err
 		}
 
-		dir, err := os.MkdirTemp("", "gemini-resume-")
-		if err != nil {
-			return err
-		}
-		t.dir = dir
-		if err := t.launch(ctx, true); err != nil {
-			return err
+		if w != nil {
+			t.bind(ctx)
+		} else {
+			dir, err := os.MkdirTemp("", "gemini-resume-")
+			if err != nil {
+				return err
+			}
+			t.dir = dir
+			if err := t.launch(ctx, true); err != nil {
+				return err
+			}
 		}
 		if err := t.sendPlainTurn(q); err != nil {
 			return err
 		}
+		var err error
 		answer, _, err = t.receive(false)
 		return err
 	})

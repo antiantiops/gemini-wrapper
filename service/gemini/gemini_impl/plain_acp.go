@@ -77,15 +77,60 @@ type acpUpdateParams struct {
 	} `json:"update"`
 }
 
+func (t *ToolSession) startACP(ctx context.Context) error {
+	dir, err := os.MkdirTemp("", "plain-acp-*")
+	if err != nil {
+		return errors.New("acp: failed to create temp directory")
+	}
+	cli := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))
+	if cli == "" {
+		cli = "agy"
+	}
+	cmd := exec.CommandContext(context.Background(), cli, "acp", "--agent", plainAgentName, "--sandbox", "--stdio")
+	cmd.Dir = dir
+	cmd.Env = plainEnv()
+	privateProcess(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return errors.New("acp: failed to open stdin pipe")
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = os.RemoveAll(dir)
+		return errors.New("acp: failed to open stdout pipe")
+	}
+	stderr := &boundedWriter{max: 64 * 1024}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = os.RemoveAll(dir)
+		return errors.New("acp: failed to start process")
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamRecordSize)
+	t.cmd, t.dir, t.in, t.scan, t.acpStderr = cmd, dir, stdin, scanner, stderr
+	t.bind(ctx)
+	return nil
+}
+
 func plainACP(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error) error {
 	return runACP(ctx, question, modelName, paths, emit, nil)
 }
 
 func runACP(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string) error {
-	return runACPSession(ctx, question, modelName, paths, emit, id, "", false)
+	return runACPSession(ctx, question, modelName, paths, emit, id, "", nil)
 }
 
-func runACPSession(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string, loadID string, recovery bool) error {
+func runACPSession(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string, loadID string, owner *ToolSession) error {
+	recovery := owner != nil && owner.RecoveryOnly
+	keep := owner != nil && owner.KeepWarm && !recovery
+	t := &ToolSession{}
+	if keep {
+		t = owner
+	}
+	warm := t.cmd != nil
 	if loadID != "" && (!conversationID.MatchString(loadID) || len(paths) > 0 || len(question) > ingestLimit) {
 		return errors.New("acp: invalid session id")
 	}
@@ -103,63 +148,20 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dir, err := os.MkdirTemp("", "plain-acp-*")
-	if err != nil {
-		return errors.New("acp: failed to create temp directory")
-	}
-	defer os.RemoveAll(dir)
-
-	cli := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))
-	if cli == "" {
-		cli = "agy"
-	}
-
-	cmd := exec.CommandContext(runCtx, cli, "acp", "--agent", plainAgentName, "--sandbox", "--stdio")
-	cmd.Dir = dir
-	cmd.Env = plainEnv()
-	privateProcess(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return errors.New("acp: failed to open stdin pipe")
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return errors.New("acp: failed to open stdout pipe")
-	}
-	var stderr boundedWriter
-	stderr.max = 64 * 1024
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return errors.New("acp: failed to start process")
-	}
-
-	// Ensure child process is terminated and reaped on every exit path.
-	closed := false
-	closeProcess := func(kill bool) error {
-		if closed {
-			return nil
+	if !warm {
+		if err := t.startACP(runCtx); err != nil {
+			return err
 		}
-		closed = true
-		_ = stdin.Close()
-		if kill && cmd.Process != nil {
-			_ = cmd.Cancel()
-		}
-		return cmd.Wait()
+	} else {
+		t.bind(runCtx)
 	}
+	retained := false
 	defer func() {
-		if !closed {
-			cancel()
-			_ = closeProcess(true)
+		if !retained {
+			t.reset()
 		}
 	}()
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamRecordSize)
-
+	dir, stdin, scanner, stderr := t.dir, t.in, t.scan, t.acpStderr
 	send := func(id int, method string, params any) error {
 		b, err := json.Marshal(acpRequest{
 			JSONRPC: "2.0",
@@ -291,55 +293,58 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		return nil, errors.New("acp: unexpected eof")
 	}
 
-	if err := send(acpIDInitialize, "initialize", map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
-	}); err != nil {
-		return err
-	}
-	if _, err := waitResp(acpIDInitialize, "", false); err != nil {
-		return err
-	}
-
-	method := "session/new"
-	params := map[string]any{"cwd": dir, "mcpServers": []any{}}
-	if loadID != "" {
-		method = "session/load"
-		params["sessionId"] = loadID
-	}
-	if err := send(acpIDSessionNew, method, params); err != nil {
-		return err
-	}
-	// session/load replays history. Never forward it to the current request.
-	raw, err := waitResp(acpIDSessionNew, loadID, false)
-	if err != nil {
-		return err
-	}
-	var result acpSessionNewResult
-	if json.Unmarshal(raw, &result) != nil {
-		return errors.New("acp: invalid session response")
-	}
-	sessionID := result.SessionID
-	if loadID != "" && sessionID == "" {
-		sessionID = loadID
-	}
-	if strings.TrimSpace(sessionID) == "" || loadID != "" && sessionID != loadID {
-		return errors.New("acp: missing or mismatched session id")
-	}
-
-	if resolvedModel, ok := resolveModelName(modelName); ok {
-		if err := send(acpIDSessionSetModel, "session/set_model", map[string]any{
-			"sessionId": sessionID,
-			"modelId":   resolvedModel,
+	sessionID := loadID
+	if !warm {
+		if err := send(acpIDInitialize, "initialize", map[string]any{
+			"protocolVersion":    1,
+			"clientCapabilities": map[string]any{},
 		}); err != nil {
 			return err
 		}
-		if _, err := waitResp(acpIDSessionSetModel, sessionID, false); err != nil {
+		if _, err := waitResp(acpIDInitialize, "", false); err != nil {
 			return err
+		}
+		method := "session/new"
+		params := map[string]any{"cwd": dir, "mcpServers": []any{}}
+		if loadID != "" {
+			method = "session/load"
+			params["sessionId"] = loadID
+		}
+		if err := send(acpIDSessionNew, method, params); err != nil {
+			return err
+		}
+		raw, err := waitResp(acpIDSessionNew, loadID, false)
+		if err != nil {
+			return err
+		}
+		var result acpSessionNewResult
+		if json.Unmarshal(raw, &result) != nil {
+			return errors.New("acp: invalid session response")
+		}
+		sessionID = result.SessionID
+		if loadID != "" && sessionID == "" {
+			sessionID = loadID
+		}
+		if strings.TrimSpace(sessionID) == "" || loadID != "" && sessionID != loadID {
+			return errors.New("acp: missing or mismatched session id")
+		}
+		if resolvedModel, ok := resolveModelName(modelName); ok {
+			if err := send(acpIDSessionSetModel, "session/set_model", map[string]any{
+				"sessionId": sessionID,
+				"modelId":   resolvedModel,
+			}); err != nil {
+				return err
+			}
+			if _, err := waitResp(acpIDSessionSetModel, sessionID, false); err != nil {
+				return err
+			}
 		}
 	}
 
 	promptID := acpIDSessionPrompt
+	if warm {
+		promptID = t.acpNext
+	}
 	turn := func(prompt []acpContentBlock) error {
 		if err := send(promptID, "session/prompt", map[string]any{
 			"sessionId": sessionID,
@@ -352,7 +357,7 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		}
 		promptResRaw, err := waitResp(promptID, sessionID, true)
 		if err != nil {
-			_ = closeProcess(true)
+			t.stop()
 			var quota *QuotaError
 			if !errors.As(err, &quota) || quota.RetryAt.IsZero() {
 				if q := quotaFromError(stderr.b.String(), time.Now()); q != nil {
@@ -408,7 +413,20 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		return errors.New("acp: empty response")
 	}
 
-	if err := closeProcess(false); err != nil {
+	if runCtx.Err() != nil {
+		return runCtx.Err()
+	}
+	if keep {
+		t.acpNext = promptID + 1
+		t.detach()
+		retained = true
+		return nil
+	}
+	_ = stdin.Close()
+	err = t.cmd.Wait()
+	t.detach()
+	t.cmd = nil
+	if err != nil {
 		if runCtx.Err() != nil {
 			return runCtx.Err()
 		}
