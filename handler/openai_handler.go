@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"gemini-wrapper/model"
@@ -13,7 +15,8 @@ import (
 )
 
 type OpenAIHandler struct {
-	service openai.Service
+	service           openai.Service
+	heartbeatInterval time.Duration
 }
 
 func NewOpenAIHandler(service openai.Service) *OpenAIHandler {
@@ -75,16 +78,16 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		modelName = "antigravity-default"
 	}
 
+	beat := h.waitForOutput(c.Request().Context(), r)
+	defer beat.close()
 	started := false
 	startStream := func() error {
 		if started {
 			return nil
 		}
 		started = true
-		r.Header().Set(echo.HeaderContentType, "text/event-stream")
-		r.Header().Set("Cache-Control", "no-cache")
-		r.Header().Set("Connection", "keep-alive")
-		r.WriteHeader(http.StatusOK)
+		beat.stop()
+		beat.commit()
 		// Send initial chunk with role
 		initialChunk := model.OpenAIChatCompletionStreamChunk{
 			ID:      completionID,
@@ -107,7 +110,7 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		return nil
 	}
 
-	resp, err := h.service.StreamChatCompletion(c.Request().Context(), req, func(delta string) error {
+	resp, err := h.service.StreamChatCompletion(beat.ctx, req, func(delta string) error {
 		if err := startStream(); err != nil {
 			return err
 		}
@@ -130,8 +133,9 @@ func (h *OpenAIHandler) streamChatCompletion(c *echo.Context, req model.OpenAICh
 		flusher.Flush()
 		return nil
 	})
+	beat.stop()
 	if err != nil {
-		if !started {
+		if !beat.committed {
 			return writeOpenAIError(c, err)
 		}
 		errPayload := map[string]interface{}{"error": map[string]interface{}{"message": err.Error(), "type": "server_error", "code": "stream_error"}}
@@ -256,16 +260,16 @@ func (h *OpenAIHandler) streamResponse(c *echo.Context, req model.OpenAIResponse
 	response := map[string]interface{}{"id": responseID, "object": "response", "status": "in_progress", "model": req.Model}
 	item := map[string]interface{}{"id": itemID, "type": "message", "role": "assistant", "status": "in_progress", "content": []interface{}{}}
 	contentPart := map[string]interface{}{"type": "output_text", "text": "", "annotations": []interface{}{}}
+	beat := h.waitForOutput(c.Request().Context(), r)
+	defer beat.close()
 	started := false
 	start := func() error {
 		if started {
 			return nil
 		}
 		started = true
-		r.Header().Set(echo.HeaderContentType, "text/event-stream")
-		r.Header().Set("Cache-Control", "no-cache")
-		r.Header().Set("Connection", "keep-alive")
-		r.WriteHeader(http.StatusOK)
+		beat.stop()
+		beat.commit()
 		if err := writeEvent("response.created", map[string]interface{}{"type": "response.created", "response": response}); err != nil {
 			return err
 		}
@@ -280,33 +284,18 @@ func (h *OpenAIHandler) streamResponse(c *echo.Context, req model.OpenAIResponse
 		}
 		return nil
 	}
-	resp, err := h.service.StreamResponse(c.Request().Context(), req, func(delta string) error {
+	resp, err := h.service.StreamResponse(beat.ctx, req, func(delta string) error {
 		if err := start(); err != nil {
 			return err
 		}
 		return writeEvent("response.output_text.delta", map[string]interface{}{"type": "response.output_text.delta", "item_id": itemID, "output_index": 0, "content_index": 0, "delta": delta})
 	})
+	beat.stop()
 	if err != nil {
-		if !started {
+		if !beat.committed {
 			return writeOpenAIError(c, err)
 		}
-		errPayload := map[string]interface{}{
-			"type":    "error",
-			"code":    "stream_error",
-			"message": err.Error(),
-		}
-		if apiErr, ok := err.(*openai.APIError); ok {
-			errPayload["message"] = apiErr.Message
-			if apiErr.Code != "" {
-				errPayload["code"] = apiErr.Code
-			}
-		}
-		if err := writeEvent("error", errPayload); err != nil {
-			return err
-		}
-		_, err := fmt.Fprint(r, "data: [DONE]\n\n")
-		flusher.Flush()
-		return err
+		return responseStreamError(r, flusher, writeEvent, err)
 	}
 	if err := start(); err != nil {
 		return err
@@ -384,12 +373,30 @@ func (h *OpenAIHandler) toolResponse(c *echo.Context, req model.OpenAIResponseRe
 	if err != nil {
 		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 400, Type: "invalid_request_error", Code: "invalid_tool_input", Message: "Invalid or unsupported function input"})
 	}
-	result, err := h.service.CreateChatCompletionContext(c.Request().Context(), chat)
-	if err != nil {
-		return writeOpenAIError(c, err)
+	ctx := c.Request().Context()
+	r := c.Response()
+	flusher, ok := r.(http.Flusher)
+	var beat *sseHeartbeat
+	if req.Stream {
+		if !ok {
+			return echo.ErrInternalServerError
+		}
+		beat = h.waitForOutput(ctx, r)
+		defer beat.close()
+		ctx = beat.ctx
 	}
-	if len(result.Choices) == 0 {
-		return writeOpenAIError(c, &openai.APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "No validated choice"})
+	result, err := h.service.CreateChatCompletionContext(ctx, chat)
+	if beat != nil {
+		beat.stop()
+	}
+	if err == nil && len(result.Choices) == 0 {
+		err = &openai.APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "No validated choice"}
+	}
+	if err != nil {
+		if beat != nil && beat.committed {
+			return responseStreamError(r, flusher, responseWriter(r, flusher), err)
+		}
+		return writeOpenAIError(c, err)
 	}
 	msg := result.Choices[0].Message
 	items := []map[string]any{}
@@ -404,13 +411,7 @@ func (h *OpenAIHandler) toolResponse(c *echo.Context, req model.OpenAIResponseRe
 	if !req.Stream {
 		return c.JSON(200, resp)
 	}
-	r := c.Response()
-	flusher, ok := r.(http.Flusher)
-	if !ok {
-		return echo.ErrInternalServerError
-	}
-	r.Header().Set(echo.HeaderContentType, "text/event-stream")
-	r.Header().Set("Cache-Control", "no-cache")
+	beat.commit()
 	send := responseWriter(r, flusher)
 	for _, event := range []string{"response.created", "response.in_progress"} {
 		if err := send(event, map[string]any{"type": event, "response": map[string]any{"id": id, "object": "response", "model": result.Model, "status": "in_progress", "output": []any{}}}); err != nil {
@@ -461,4 +462,76 @@ func (h *OpenAIHandler) toolResponse(c *echo.Context, req model.OpenAIResponseRe
 	_, err = fmt.Fprint(r, "data: [DONE]\n\n")
 	flusher.Flush()
 	return err
+}
+
+func responseStreamError(r http.ResponseWriter, flusher http.Flusher, writeEvent func(string, any) error, err error) error {
+	errPayload := map[string]interface{}{
+		"type":    "error",
+		"code":    "stream_error",
+		"message": err.Error(),
+	}
+	if apiErr, ok := err.(*openai.APIError); ok {
+		errPayload["message"] = apiErr.Message
+		if apiErr.Code != "" {
+			errPayload["code"] = apiErr.Code
+		}
+	}
+	if err := writeEvent("error", errPayload); err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(r, "data: [DONE]\n\n")
+	flusher.Flush()
+	return err
+}
+
+// Only the heartbeat goroutine owns the writer until stop returns. Committing
+// HTTP headers never starts a model event or advances its sequence number.
+type sseHeartbeat struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stop      func()
+	writer    http.ResponseWriter
+	committed bool
+}
+
+func (b *sseHeartbeat) commit() {
+	if b.committed {
+		return
+	}
+	b.committed = true
+	r := b.writer
+	r.Header().Set(echo.HeaderContentType, "text/event-stream")
+	r.Header().Set("Cache-Control", "no-cache")
+	r.Header().Set("X-Accel-Buffering", "no")
+	r.WriteHeader(http.StatusOK)
+}
+func (b *sseHeartbeat) close() { b.stop(); b.cancel() }
+func (h *OpenAIHandler) waitForOutput(parent context.Context, r http.ResponseWriter) *sseHeartbeat {
+	ctx, cancel := context.WithCancel(parent)
+	stop, done := make(chan struct{}), make(chan struct{})
+	b := &sseHeartbeat{ctx: ctx, cancel: cancel, writer: r, stop: sync.OnceFunc(func() { close(stop); <-done })}
+	interval := h.heartbeatInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-ticker.C:
+				b.commit()
+				if _, err := fmt.Fprint(r, ": keep-alive\n\n"); err != nil || http.NewResponseController(r).Flush() != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return b
 }
