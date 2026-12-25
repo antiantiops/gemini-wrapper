@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -159,6 +160,7 @@ func (s *GeminiService) streamRaw(ctx context.Context, question, modelName strin
 		cli = "agy"
 	}
 	cmd := exec.CommandContext(ctx, cli, args...)
+	clientStage(ctx, "startup")
 	if fileDir != "" {
 		cmd.Dir = fileDir
 	} else if mcpPrompt != nil {
@@ -192,6 +194,11 @@ func (s *GeminiService) streamRaw(ctx context.Context, question, modelName strin
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	if mcpPrompt != nil {
+		clientStage(ctx, "ingestion")
+	} else {
+		clientStage(ctx, "inference")
+	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), maxStreamRecordSize)
 	abort := func() {
@@ -201,6 +208,7 @@ func (s *GeminiService) streamRaw(ctx context.Context, question, modelName strin
 		_ = cmd.Wait()
 	}
 	hasText := false
+	mcpInferenceStarted := false
 	for scanner.Scan() {
 		event, err := parseAgyStreamEvent(scanner.Bytes())
 		if err != nil {
@@ -271,6 +279,13 @@ func (s *GeminiService) streamRaw(ctx context.Context, question, modelName strin
 			if err := mcpPrompt.Observe(event); err != nil {
 				abort()
 				return nil, err
+			}
+			if event.Type == "step_update" {
+				step, _ := event.RawEvent["step_update"].(map[string]interface{})
+				if !mcpInferenceStarted && step["step_type"] == "tool" && step["state"] == "DONE" && !slices.Contains(mcpPrompt.seen, false) {
+					clientStage(ctx, "inference")
+					mcpInferenceStarted = true
+				}
 			}
 			continue
 		}

@@ -145,6 +145,17 @@ Phase 0 compared full ingestion, fresh-process resume and retained processes. Th
 
 All six proposals matched the tool, ordered references and cumulative results; media answers also matched color and pitch direction. Each follow-up sent 12470 delta bytes, with one validated attempt and no recovery. Each sequence retained one PID. After 63 idle seconds neither child processes nor request workspaces remained. These samples do not establish production hit rate, token savings or isolated process-startup savings.
 
-Eight simulated HTTP scenarios passed, including dead process, invalid output, quota and mismatched ID. Vet and race checks excluding `TestAdaptiveClient` passed. The unfiltered suite still fails nine pre-existing cases there: the fixture expects a staged file for a prompt in the MCP range.
+Eight simulated HTTP scenarios passed, including dead process, invalid output, quota and mismatched ID. Vet and race checks excluding `TestAdaptiveClient` passed. At this revision nine cases failed because the fixture expected a staged file for a prompt in the MCP range. The updated fixture exercises legacy file fallback with an unavailable argv route; the production policy is unchanged.
 
-For a single isolated sequence compare `request_prompt.bytes` and `reuse_delta.bytes` on the same turn. Count a warm hit only after checking transport, validation and absence of fallback. Do not pair adjacent records under concurrency. Logs do not independently measure pure model inference, separate all startup/ingestion/recovery costs or expose an idle-process gauge. Routed acceptance remains unverified.
+For a single isolated sequence compare `request_prompt.bytes` and `reuse_delta.bytes` on the same turn. Count a warm hit only after checking transport, validation and absence of fallback. Do not pair adjacent records under concurrency. This historical build did not separate stage times. Routed acceptance remains unverified.
+
+## Client-tool timing
+
+`client_timing` is one log per buffered client-tool request, including failures. Durations are monotonic milliseconds; unentered stages report zero. The four intervals do not overlap:
+
+- `startup_ms`: CLI process setup through launch, or ACP launch through initialization, session creation/load and model selection. CLI has no readiness handshake: later initialization is included in the first turn. Warm reuse skips launch.
+- `ingestion_ms`: file staging and multi-turn ACKs, legacy file reads through required coverage, or MCP through the last verified chunk. No separate ingestion for inline argv or delta-only turns.
+- `inference_ms`: observed final-answer turn, not pure model compute. Includes transport and upstream waits. A failed turn may end before an answer arrives.
+- `recovery_ms`: second attempt, including nested launch and ingestion, or internal media resume. `recovery_attempted` indicates an attempt, not success.
+
+`elapsed_ms` also includes unassigned work such as validation and cleanup. It excludes downstream HTTP delivery. No raw prompts, IDs or tool arguments are included in this record.

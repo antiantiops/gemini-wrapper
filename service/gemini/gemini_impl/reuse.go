@@ -88,11 +88,12 @@ func (s *GeminiService) ResumeWarmDelta(ctx context.Context, t *ToolSession, id,
 				return err
 			}
 		}
+		clientStage(ctx, "inference")
 		if err := t.sendPlainTurn(q); err != nil {
 			return err
 		}
 		var err error
-		answer, _, err = t.receive(false)
+		answer, _, err = t.receive(ctx, false)
 		return err
 	})
 	if ctx.Err() != nil {

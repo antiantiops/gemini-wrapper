@@ -149,6 +149,7 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 	defer cancel()
 
 	if !warm {
+		clientStage(ctx, "startup")
 		if err := t.startACP(runCtx); err != nil {
 			return err
 		}
@@ -341,6 +342,7 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		}
 	}
 
+	clientStage(ctx, "")
 	promptID := acpIDSessionPrompt
 	if warm {
 		promptID = t.acpNext
@@ -389,6 +391,7 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		}
 		chunks := ingestChunks([]byte(promptText), limit)
 		slog.Info("ingest_plan", "transport", "acp", "limit", limit, "segments", len(chunks))
+		clientStage(ctx, "ingestion")
 		ingesting = true
 		for i, chunk := range chunks {
 			expected := fmt.Sprintf("ACK %d/%d", i+1, len(chunks))
@@ -406,9 +409,11 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		promptText = "Concatenate the preceding data segments exactly in order without their framing lines. Attached media correspond to the numbered attachment labels. Now answer the original request following its client-tool response contract. Return only the final answer."
 	}
 	prompt := append([]acpContentBlock{{Type: "text", Text: promptText}}, mediaBlocks...)
+	clientStage(ctx, "inference")
 	if err := turn(prompt); err != nil {
 		return err
 	}
+	clientStage(ctx, "")
 	if !emitted {
 		return errors.New("acp: empty response")
 	}

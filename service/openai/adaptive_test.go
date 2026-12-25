@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"gemini-wrapper/model"
 	"gemini-wrapper/service/gemini/gemini_impl"
@@ -41,11 +42,26 @@ if mode!='resume':
 			if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
+			// This fixture exercises legacy file fallback, not the 100–250 KiB MCP lane.
+			t.Setenv("ANTIGRAVITY_PLAIN_AGENT", "false")
+			backend := &gemini_impl.GeminiService{}
+			name := "test-" + mode + rand.Text()
+			payload := strings.Repeat("x", 96000)
+			// Open the argv breaker for this model/size bucket with a missing binary.
+			t.Setenv("ANTIGRAVITY_CLI_COMMAND", filepath.Join(dir, "missing"))
+			for range 3 {
+				var session gemini_impl.ToolSession
+				_, _, err := backend.ClientTurn(context.Background(), &session, payload, name)
+				session.Close()
+				if !os.IsNotExist(err) {
+					t.Fatalf("expected missing CLI, got %v", err)
+				}
+			}
 			t.Setenv("ANTIGRAVITY_CLI_COMMAND", bin)
 			t.Setenv("FAKE_MODE", mode)
 			t.Setenv("FAKE_COUNT", count)
-			a := NewGeminiAdapter(&gemini_impl.GeminiService{})
-			req := model.OpenAIChatCompletionRequest{Model: "test-" + mode, Messages: []model.OpenAIChatMessage{{Role: "user", Content: "OpenClaw " + strings.Repeat("x", 120000)}}, Tools: []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file", Parameters: map[string]any{"type": "object", "required": []any{"path"}, "properties": map[string]any{"path": map[string]any{"type": "string"}}}}}}}
+			a := NewGeminiAdapter(backend)
+			req := model.OpenAIChatCompletionRequest{Model: name, Messages: []model.OpenAIChatMessage{{Role: "user", Content: "OpenClaw " + payload}}, Tools: []model.OpenAITool{{Type: "function", Function: model.OpenAIFunctionDefinition{Name: "read_file", Parameters: map[string]any{"type": "object", "required": []any{"path"}, "properties": map[string]any{"path": map[string]any{"type": "string"}}}}}}}
 			limit := 10 * time.Second
 			if mode == "deadline" {
 				limit = time.Second

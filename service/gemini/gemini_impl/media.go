@@ -80,7 +80,7 @@ func (s *GeminiService) mediaResume(ctx context.Context, t *ToolSession, key, pr
 	if err = json.NewEncoder(t.in).Encode(msg); err != nil {
 		return err
 	}
-	answer, _, recvErr := t.receive(false)
+	answer, _, recvErr := t.receive(ctx, false)
 	if recvErr != nil {
 		err = recvErr
 		return err
@@ -262,6 +262,7 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 		return acpErr
 	}
 
+	ClientRecovery(ctx)
 	t.attempt++
 	if err := s.mediaResume(runCtx, t, resumeKey, mediaResumePrompt, time.Until(deadline), emit); err != nil {
 		if errors.Is(err, ErrTransportUnavailable) {

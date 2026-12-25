@@ -335,6 +335,7 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 		return b.String(), status, err
 	}
 	if route == "file" {
+		clientStage(ctx, "ingestion")
 		encoding := ""
 		if !t.plain && strings.Count(q, "\n") >= 400 && strings.Count(q, "\n") > len(q)/256 {
 			var marker string
@@ -369,6 +370,11 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 		}
 		if err = t.launch(ctx, false); err != nil {
 			return
+		}
+		if t.plain {
+			clientStage(ctx, "inference")
+		} else {
+			clientStage(ctx, "ingestion")
 		}
 	} else {
 		i := strings.LastIndex(q, "[CORRECTIVE RETRY]")
@@ -405,7 +411,7 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 			return
 		}
 	}
-	return t.receive(route == "file")
+	return t.receive(ctx, route == "file")
 }
 
 const ingestChunkSize = ingestLimit - 4096
@@ -449,6 +455,7 @@ func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string,
 	if err = t.launch(ctx, false); err != nil {
 		return "", nil, err
 	}
+	clientStage(ctx, "ingestion")
 	limit := ingestSize(t.model, len(b))
 	if t.RecoveryOnly || t.attempt > 1 {
 		limit = ingestChunkSize
@@ -460,7 +467,7 @@ func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string,
 		if err = t.sendPlainTurn(content); err != nil {
 			return "", nil, err
 		}
-		ack, _, e := t.receive(part == 0)
+		ack, _, e := t.receive(ctx, part == 0)
 		if e != nil {
 			if errors.Is(e, ErrPromptFileViolation) {
 				return "", nil, errUpstream
@@ -474,10 +481,11 @@ func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string,
 			return "", nil, errUpstream
 		}
 	}
+	clientStage(ctx, "inference")
 	if err = t.sendPlainTurn("Reconstruct the original prompt by concatenating preceding data segments exactly in order. Now follow its last user instruction and client-tool response contract. Return only the final answer."); err != nil {
 		return "", nil, err
 	}
-	answer, status, err := t.receive(false)
+	answer, status, err := t.receive(ctx, false)
 	if errors.Is(err, ErrPromptFileViolation) || err == nil && strings.Contains(answer, "<truncated ") {
 		return "", nil, errUpstream
 	}
@@ -490,6 +498,8 @@ func (t *ToolSession) sendPlainTurn(content string) error {
 }
 
 func (t *ToolSession) launch(ctx context.Context, resume bool) error {
+	clientStage(ctx, "startup")
+	defer clientStage(ctx, "")
 	cli := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))
 	if cli == "" {
 		cli = "agy"
@@ -543,7 +553,7 @@ func (t *ToolSession) launch(ctx context.Context, resume bool) error {
 	t.scan.Buffer(make([]byte, 65536), maxStreamRecordSize)
 	return nil
 }
-func (t *ToolSession) receive(first bool) (string, *model.GeminiStatus, error) {
+func (t *ToolSession) receive(ctx context.Context, first bool) (string, *model.GeminiStatus, error) {
 	seen := make(map[int]bool)
 	reads := 0
 	for t.scan.Scan() {
@@ -577,6 +587,9 @@ func (t *ToolSession) receive(first bool) (string, *model.GeminiStatus, error) {
 				}
 				seen[int(offset)] = true
 				reads++
+				if reads == (t.size+readWindow-1)/readWindow {
+					clientStage(ctx, "inference")
+				}
 			default:
 				return "", nil, ErrPromptFileViolation
 			}

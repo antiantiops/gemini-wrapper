@@ -561,6 +561,8 @@ var errNativeTool = errors.New("AGY attempted to use a native tool instead of re
 
 // Both chat paths buffer output and reject native tool events before exposing it.
 func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, modelName string, tc toolChoiceConfig, req model.OpenAIChatCompletionRequest) (string, *model.GeminiStatus, []model.OpenAIToolCall, error) {
+	ctx, finishTiming := gemini_impl.WithClientTiming(ctx)
+	defer finishTiming()
 	tools, paths := req.Tools, req.PreparedPaths
 	var session gemini_impl.ToolSession
 	defer session.Close()
@@ -650,7 +652,11 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		if err := ctx.Err(); err != nil {
 			return "", nil, nil, err
 		}
+		if attempt == 1 {
+			gemini_impl.ClientRecovery(ctx)
+		}
 		answer, status, err := ask(question)
+		gemini_impl.EndClientStage(ctx)
 		answer = unmask(answer)
 		if ctx.Err() != nil {
 			return "", nil, nil, ctx.Err()
