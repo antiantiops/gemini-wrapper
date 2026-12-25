@@ -1,6 +1,8 @@
 package appmiddleware
 
 import (
+	"context"
+	"crypto/sha256"
 	"net/http"
 	"strings"
 
@@ -11,6 +13,13 @@ import (
 
 type AuthConfig struct {
 	APIKey string
+}
+
+type authScope struct{}
+
+func ReuseScope(ctx context.Context) ([32]byte, bool) {
+	scope, ok := ctx.Value(authScope{}).([32]byte)
+	return scope, ok
 }
 
 func RequireBearerAuth(cfg AuthConfig) echo.MiddlewareFunc {
@@ -30,6 +39,7 @@ func RequireBearerAuth(cfg AuthConfig) echo.MiddlewareFunc {
 				}})
 			}
 
+			c.SetRequest(c.Request().WithContext(context.WithValue(c.Request().Context(), authScope{}, sha256.Sum256([]byte(cfg.APIKey)))))
 			return next(c)
 		}
 	}

@@ -118,3 +118,10 @@ Known model aliases are normalized. Other model IDs pass through to AGY. An empt
 - Read [request routing and validation](service/openai/openai_adapter.go), [adaptive recovery](service/gemini/gemini_impl/adaptive.go), [shared stream transport](service/gemini/gemini_impl/stream.go), [model resolution](service/gemini/gemini_impl/gemini_impl.go), [ACP](service/gemini/gemini_impl/plain_acp.go) and [MCP](service/gemini/gemini_impl/prompt_mcp.go).
 
 Design history: [adaptive client tools](https://github.com/antiantiops/gemini-wrapper/commit/e8dbb14) and [custom-agent media and text routing](https://github.com/antiantiops/gemini-wrapper/commit/4ac3883).
+
+## Long tool continuations (Phase 1)
+Authenticated Chat Completions only, explicit model, prompt before masking >250 KiB text or >128 KiB media. Set `ANTIGRAVITY_SESSION_REUSE=false` to disable. No process pool. Each adapter holds up to 256 single-use entries for 10 minutes. No raw prompts or attachments in this index. The AGY profile remains local to that wrapper; restart the wrapper when changing upstream accounts. Existing AGY conversation storage is separate from index expiry.
+
+Clients must echo opaque `call_gw_` IDs and matching history. The IDs plus the full authenticated prefix act as a continuation capability, not proof of human identity behind a shared key. Never log or share histories between users. Check the last eight eligible prefixes, longest first; only complete assistant/tool cycles may follow. Recheck ordered uploaded bytes for ACP. Changed tools, missing IDs, compaction or incompatible history require fresh input. Replay from a different wrapper can include complete intervening tool cycles. Only validated first-attempt tool replies seed entries.
+
+CLI resumes by explicit conversation ID, ACP via session/load, then sends at most 128 KiB of masked delta. A 60 s child limit sits inside the request deadline. Buffered failure can consume the one recovery as a fresh full turn; no quota, cancellation or boundary retries. Observe reuse_miss, reuse_delta, reuse_fallback and client_request; transport success alone is not validation.

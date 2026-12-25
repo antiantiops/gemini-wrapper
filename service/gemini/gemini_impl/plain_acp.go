@@ -81,6 +81,13 @@ func plainACP(ctx context.Context, question, modelName string, paths []string, e
 }
 
 func runACP(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string) error {
+	return runACPSession(ctx, question, modelName, paths, emit, id, "")
+}
+
+func runACPSession(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string, loadID string) error {
+	if loadID != "" && (!conversationID.MatchString(loadID) || len(paths) > 0 || len(question) > ingestLimit) {
+		return errors.New("acp: invalid session id")
+	}
 	clearID := func() {
 		if id != nil {
 			*id = ""
@@ -220,7 +227,7 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 						clearID()
 						return nil, fmt.Errorf("acp: tool call rejected: %w", ErrPromptFileViolation)
 					case "agent_message_chunk":
-						if allowStream && (ingesting || expectedID > acpIDSessionPrompt) && upd.SessionID != sessionID {
+						if allowStream && (loadID != "" || ingesting || expectedID > acpIDSessionPrompt) && upd.SessionID != sessionID {
 							clearID()
 							return nil, errors.New("acp: session mismatch")
 						}
@@ -293,21 +300,31 @@ func runACP(ctx context.Context, question, modelName string, paths []string, emi
 		return err
 	}
 
-	if err := send(acpIDSessionNew, "session/new", map[string]any{
-		"cwd":        dir,
-		"mcpServers": []any{},
-	}); err != nil {
+	method := "session/new"
+	params := map[string]any{"cwd": dir, "mcpServers": []any{}}
+	if loadID != "" {
+		method = "session/load"
+		params["sessionId"] = loadID
+	}
+	if err := send(acpIDSessionNew, method, params); err != nil {
 		return err
 	}
-	newResRaw, err := waitResp(acpIDSessionNew, "", false)
+	// session/load replays history. Never forward it to the current request.
+	raw, err := waitResp(acpIDSessionNew, loadID, false)
 	if err != nil {
 		return err
 	}
-	var newRes acpSessionNewResult
-	if err := json.Unmarshal(newResRaw, &newRes); err != nil || strings.TrimSpace(newRes.SessionID) == "" {
-		return errors.New("acp: missing session id")
+	var result acpSessionNewResult
+	if json.Unmarshal(raw, &result) != nil {
+		return errors.New("acp: invalid session response")
 	}
-	sessionID := newRes.SessionID
+	sessionID := result.SessionID
+	if loadID != "" && sessionID == "" {
+		sessionID = loadID
+	}
+	if strings.TrimSpace(sessionID) == "" || loadID != "" && sessionID != loadID {
+		return errors.New("acp: missing or mismatched session id")
+	}
 
 	if resolvedModel, ok := resolveModelName(modelName); ok {
 		if err := send(acpIDSessionSetModel, "session/set_model", map[string]any{

@@ -139,6 +139,7 @@ func record(key, route string, elapsed time.Duration, err error) {
 
 // ToolSession belongs to exactly one buffered HTTP request. No process pool, no --continue.
 type ToolSession struct {
+	RecoveryOnly                 bool // Full replay after a failed cross-request resume.
 	cmd                          *exec.Cmd
 	in                           io.WriteCloser
 	scan                         *bufio.Scanner

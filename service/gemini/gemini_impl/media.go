@@ -158,7 +158,7 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 		timer   *time.Timer
 	)
 	reserve := mediaEstimate(resumeKey, mediaResumeCold) + 2*time.Second
-	if remaining > reserve && allowed(resumeKey, remaining, mediaResumeCold, false) {
+	if !t.RecoveryOnly && remaining > reserve && allowed(resumeKey, remaining, mediaResumeCold, false) {
 		// Leave room for recovery even when the caller allows long generations.
 		wait := min(remaining-reserve, max(5*time.Second, mediaEstimate(acpKey, coldFirstOutput)*3/2))
 		slog.Info("media_budget", "remaining_ms", remaining.Milliseconds(), "first_output_ms", wait.Milliseconds(), "reserve_ms", reserve.Milliseconds())
@@ -254,7 +254,7 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 	if wasEmitted {
 		return acpErr
 	}
-	if !ready {
+	if t.RecoveryOnly || !ready {
 		return acpErr
 	}
 

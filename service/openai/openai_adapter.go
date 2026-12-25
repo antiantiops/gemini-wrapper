@@ -19,6 +19,7 @@ import (
 
 type AntigravityAdapter struct {
 	geminiService gemini.GeminiService
+	reuse         reuseStore
 }
 
 func NewAntigravityAdapter(geminiService gemini.GeminiService) *AntigravityAdapter {
@@ -82,7 +83,7 @@ func (a *AntigravityAdapter) CreateChatCompletionContext(ctx context.Context, re
 	var toolCalls []model.OpenAIToolCall
 	var ok bool
 	if len(req.Tools) > 0 {
-		answer, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc, req.PreparedPaths)
+		answer, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, tc, req)
 		ok = len(toolCalls) > 0
 	} else {
 		if backend, ok := a.geminiService.(*gemini_impl.GeminiService); ok && len(req.PreparedPaths) > 0 {
@@ -284,7 +285,7 @@ func (a *AntigravityAdapter) StreamChatCompletion(ctx context.Context, req model
 	var err error
 	var toolCalls []model.OpenAIToolCall
 	if len(req.Tools) > 0 {
-		ansStr, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, req.Tools, tc, req.PreparedPaths)
+		ansStr, status, toolCalls, err = a.clientToolResponse(ctx, prompt, modelName, tc, req)
 		ok = len(toolCalls) > 0
 	} else {
 		// Retry only before meaningful content reaches the consumer. Keep
@@ -559,10 +560,12 @@ var toolCallRegex = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
 var errNativeTool = errors.New("AGY attempted to use a native tool instead of returning a client tool call")
 
 // Both chat paths buffer output and reject native tool events before exposing it.
-func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, modelName string, tools []model.OpenAITool, tc toolChoiceConfig, paths []string) (string, *model.GeminiStatus, []model.OpenAIToolCall, error) {
+func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, modelName string, tc toolChoiceConfig, req model.OpenAIChatCompletionRequest) (string, *model.GeminiStatus, []model.OpenAIToolCall, error) {
+	tools, paths := req.Tools, req.PreparedPaths
 	var session gemini_impl.ToolSession
 	defer session.Close()
-	tokenBySpelling := make(map[string]string)
+	plan := a.planReuse(ctx, req, len(prompt))
+	tokenBySpelling := plan.masks
 	mask := func(question string) string {
 		return regexp.MustCompile(`(?i)open[ _-]*claw|harness|gemini[ _-]*wrapper`).ReplaceAllStringFunc(question, func(spelling string) string {
 			if token, ok := tokenBySpelling[spelling]; ok {
@@ -597,6 +600,9 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 	ask := func(question string) (string, *model.GeminiStatus, error) {
 		slog.Info("request_prompt", "bytes", len(question), "tools", len(tools), "masked", strings.Count(question, "[MASK_"))
 		if backend, ok := a.geminiService.(*gemini_impl.GeminiService); ok {
+			if plan.id != "" && session.Attempts() == 0 {
+				return plan.resume(ctx, backend, &session, mask(plan.delta), modelName, paths)
+			}
 			if len(paths) > 0 {
 				var answer strings.Builder
 				err := backend.MediaTurn(ctx, &session, question, modelName, paths, func(event gemini_impl.StreamEvent) error {
@@ -629,6 +635,14 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		})
 		return answer.String(), status, err
 	}
+	fallback := func() {
+		session.Close()
+		session = gemini_impl.ToolSession{RecoveryOnly: true}
+		route, _, skip := gemini_impl.ClientToolPolicy(len(question))
+		session.PinClientToolPolicy(route, skip)
+		plan.id = ""
+		slog.Info("reuse_fallback")
+	}
 	strictRetry := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -639,6 +653,14 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		if ctx.Err() != nil {
 			return "", nil, nil, ctx.Err()
 		}
+		if attempt == 0 && plan.id != "" && err != nil {
+			var quota *gemini_impl.QuotaError
+			if errors.As(err, &quota) || errors.Is(err, gemini_impl.ErrPromptFileViolation) {
+				return "", status, nil, err
+			}
+			fallback()
+			continue
+		}
 		if errors.Is(err, gemini_impl.ErrTransportRetry) && attempt == 0 {
 			continue
 		}
@@ -646,6 +668,10 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 			return "", status, nil, err
 		}
 		if err == nil && strings.TrimSpace(answer) == "" {
+			if plan.id != "" {
+				fallback()
+				continue
+			}
 			if attempt == 1 || session.Attempts() >= 2 {
 				return "", status, nil, &APIError{HTTPStatus: 502, Type: "server_error", Code: "empty_response", Message: "AGY returned empty output after one retry"}
 			}
@@ -673,10 +699,17 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 		}
 		if err == nil {
 			session.Validated()
+			if plan.enabled && len(calls) > 0 && attempt == 0 {
+				a.remember(plan, req, session.ContinuationID(paths), calls)
+			}
 			return answer, status, calls, nil
 		}
 		if attempt == 1 || session.Attempts() >= 2 {
 			return "", status, nil, invalidToolCallError(err)
+		}
+		if plan.id != "" {
+			fallback()
+			continue
 		}
 		strictRetry = tc.mode != "none"
 		question = mask(correctiveToolRetryPrompt(prompt, err))
