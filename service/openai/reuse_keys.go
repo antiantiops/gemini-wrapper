@@ -10,7 +10,6 @@ import (
 	"gemini-wrapper/model"
 	"gemini-wrapper/service/gemini/gemini_impl"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 )
@@ -100,7 +99,7 @@ func toolTail(msgs []model.OpenAIChatMessage) bool {
 func (a *AntigravityAdapter) planReuse(ctx context.Context, req model.OpenAIChatCompletionRequest, size int) reusePlan {
 	p := reusePlan{continuation: continuation{masks: make(map[string]string)}}
 	scope, ok := appmiddleware.ReuseScope(ctx)
-	if !ok || os.Getenv("ANTIGRAVITY_SESSION_REUSE") == "false" || strings.TrimSpace(req.Model) == "" || strings.TrimSpace(req.Model) == "antigravity-default" || size <= 128*1024 || len(req.PreparedPaths) == 0 && size <= 250*1024 {
+	if !ok || strings.TrimSpace(req.Model) == "" || strings.TrimSpace(req.Model) == "antigravity-default" || size <= 128*1024 || len(req.PreparedPaths) == 0 && size <= 250*1024 {
 		return p
 	}
 	keys, ok := reuseKeys(scope, req)
