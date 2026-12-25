@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -32,6 +33,7 @@ var (
 
 const argvLimit = 100 * 1024
 const plainFileLimit = 128 * 1024
+const ingestLimit = 128 * 1024
 const readWindow = 46080 // AGY 1.6.1 ByteOffset window, reject gaps on version changes.
 
 // ClientToolPolicy pins routing from initial masked prompt byte size.
@@ -328,6 +330,9 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 				return "", nil, errFileSetup
 			}
 			q = string(b)
+			if len(b) > plainFileLimit {
+				return t.receivePlainChunks(ctx, b)
+			}
 		} else {
 			var offsets []int
 			for off := 0; off < len(q); off += readWindow {
@@ -375,6 +380,62 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 	}
 	return t.receive(route == "file")
 }
+
+func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string, *model.GeminiStatus, error) {
+	var err error
+	if !utf8.Valid(b) {
+		return "", nil, errFileSetup
+	}
+	if err = t.launch(ctx, false); err != nil {
+		return "", nil, err
+	}
+	start := 0
+	chunks := make([][]byte, 0, (len(b)+ingestLimit-1)/ingestLimit)
+	for start < len(b) {
+		end := min(start+ingestLimit-4096, len(b))
+		for end < len(b) && !utf8.RuneStart(b[end]) {
+			end--
+		}
+		if end == start {
+			return "", nil, errFileSetup
+		}
+		chunks = append(chunks, b[start:end])
+		start = end
+	}
+	for part, chunk := range chunks {
+		content := fmt.Sprintf("Data segment %d/%d of the assembled prompt follows. Preserve it in order; do not answer until final segment. Reply exactly ACK %d/%d.\n%s", part+1, len(chunks), part+1, len(chunks), string(chunk))
+		if err = t.sendPlainTurn(content); err != nil {
+			return "", nil, err
+		}
+		ack, _, e := t.receive(part == 0)
+		if e != nil {
+			if errors.Is(e, ErrPromptFileViolation) {
+				return "", nil, errUpstream
+			}
+			return "", nil, e
+		}
+		if !conversationID.MatchString(t.id) || strings.TrimSpace(ack) != fmt.Sprintf("ACK %d/%d", part+1, len(chunks)) {
+			if e != nil {
+				return "", nil, e
+			}
+			return "", nil, errUpstream
+		}
+	}
+	if err = t.sendPlainTurn("Reconstruct the original prompt by concatenating preceding data segments exactly in order. Now follow its last user instruction and client-tool response contract. Return only the final answer."); err != nil {
+		return "", nil, err
+	}
+	answer, status, err := t.receive(false)
+	if errors.Is(err, ErrPromptFileViolation) || err == nil && strings.Contains(answer, "<truncated ") {
+		return "", nil, errUpstream
+	}
+	return answer, status, err
+}
+
+func (t *ToolSession) sendPlainTurn(content string) error {
+	msg := map[string]any{"event": "user", "message": map[string]string{"role": "user", "content": content}}
+	return json.NewEncoder(t.in).Encode(msg)
+}
+
 func (t *ToolSession) launch(ctx context.Context, resume bool) error {
 	cli := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_COMMAND"))
 	if cli == "" {
