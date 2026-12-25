@@ -34,13 +34,8 @@ const argvLimit = 100 * 1024
 const plainFileLimit = 128 * 1024
 const readWindow = 46080 // AGY 1.6.1 ByteOffset window, reject gaps on version changes.
 
-const ClientToolSizePolicyEnv = "ANTIGRAVITY_CLIENT_TOOL_SIZE_POLICY"
-
 // ClientToolPolicy pins routing from initial masked prompt byte size.
 func ClientToolPolicy(size int) (route string, budget time.Duration, noEstimate bool) {
-	if !parseEnvBool(ClientToolSizePolicyEnv, false) {
-		return "", 0, false
-	}
 	switch {
 	case size > 250*1024:
 		return "file", 300 * time.Second, true

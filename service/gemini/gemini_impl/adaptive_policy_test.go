@@ -7,11 +7,6 @@ import (
 )
 
 func TestClientToolPolicyBoundaries(t *testing.T) {
-	t.Setenv(ClientToolSizePolicyEnv, "0")
-	if route, budget, noEstimate := ClientToolPolicy(250*1024 + 1); route != "" || budget != 0 || noEstimate {
-		t.Fatalf("legacy policy = %q, %v, %v", route, budget, noEstimate)
-	}
-	t.Setenv(ClientToolSizePolicyEnv, "1")
 	for _, tc := range []struct {
 		size       int
 		route      string
