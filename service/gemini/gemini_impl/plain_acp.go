@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,10 +82,10 @@ func plainACP(ctx context.Context, question, modelName string, paths []string, e
 }
 
 func runACP(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string) error {
-	return runACPSession(ctx, question, modelName, paths, emit, id, "")
+	return runACPSession(ctx, question, modelName, paths, emit, id, "", false)
 }
 
-func runACPSession(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string, loadID string) error {
+func runACPSession(ctx context.Context, question, modelName string, paths []string, emit func(StreamEvent) error, id *string, loadID string, recovery bool) error {
 	if loadID != "" && (!conversationID.MatchString(loadID) || len(paths) > 0 || len(question) > ingestLimit) {
 		return errors.New("acp: invalid session id")
 	}
@@ -377,7 +378,12 @@ func runACPSession(ctx context.Context, question, modelName string, paths []stri
 		if !utf8.ValidString(promptText) {
 			return errors.New("acp: invalid UTF-8")
 		}
-		chunks := ingestChunks([]byte(promptText))
+		limit := ingestSize(modelName, len(promptText))
+		if recovery {
+			limit = ingestChunkSize
+		}
+		chunks := ingestChunks([]byte(promptText), limit)
+		slog.Info("ingest_plan", "transport", "acp", "limit", limit, "segments", len(chunks))
 		ingesting = true
 		for i, chunk := range chunks {
 			expected := fmt.Sprintf("ACK %d/%d", i+1, len(chunks))

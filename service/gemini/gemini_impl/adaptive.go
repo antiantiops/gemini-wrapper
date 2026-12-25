@@ -384,11 +384,25 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 
 const ingestChunkSize = ingestLimit - 4096
 
-func ingestChunks(b []byte) [][]byte {
+func ingestSize(model string, n int) int {
+	resolved, _ := resolveModelName(model)
+	if resolved != "gemini-4-neon-high" || n <= 2*ingestChunkSize {
+		return ingestChunkSize
+	}
+	best := ingestChunkSize
+	for _, limit := range []int{150 * 1024, 160 * 1024} {
+		if (n-1)/limit < (n-1)/best {
+			best = limit
+		}
+	}
+	return best
+}
+
+func ingestChunks(b []byte, limit int) [][]byte {
 	start := 0
-	chunks := make([][]byte, 0, (len(b)+ingestLimit-1)/ingestLimit)
+	chunks := make([][]byte, 0, (len(b)+limit-1)/limit)
 	for start < len(b) {
-		end := min(start+ingestChunkSize, len(b))
+		end := min(start+limit, len(b))
 		for end < len(b) && !utf8.RuneStart(b[end]) {
 			end--
 		}
@@ -409,7 +423,12 @@ func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string,
 	if err = t.launch(ctx, false); err != nil {
 		return "", nil, err
 	}
-	chunks := ingestChunks(b)
+	limit := ingestSize(t.model, len(b))
+	if t.RecoveryOnly || t.attempt > 1 {
+		limit = ingestChunkSize
+	}
+	chunks := ingestChunks(b, limit)
+	slog.Info("ingest_plan", "transport", "cli", "limit", limit, "segments", len(chunks))
 	for part, chunk := range chunks {
 		content := fmt.Sprintf("Data segment %d/%d of the assembled prompt follows. Preserve it in order; do not answer until final segment. Reply exactly ACK %d/%d.\n%s", part+1, len(chunks), part+1, len(chunks), string(chunk))
 		if err = t.sendPlainTurn(content); err != nil {

@@ -49,7 +49,7 @@ func (s *GeminiService) ResumeDelta(ctx context.Context, t *ToolSession, id, q, 
 	err := s.RunQuotaTurn(name, func() error {
 		if len(paths) > 0 {
 			var buf strings.Builder
-			err := runACPSession(ctx, q, name, nil, func(ev StreamEvent) error { buf.WriteString(ev.Delta); return nil }, nil, id)
+			err := runACPSession(ctx, q, name, nil, func(ev StreamEvent) error { buf.WriteString(ev.Delta); return nil }, nil, id, false)
 			answer = buf.String()
 			return err
 		}

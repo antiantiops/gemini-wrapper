@@ -138,7 +138,11 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 	coldFirstOutput := 30 * time.Second
 	if len(q) > ingestLimit {
 		acpKey = keyFor(name, "acp-multi", len(q))
-		chunks := (len(q) + ingestChunkSize - 1) / ingestChunkSize
+		limit := ingestSize(name, len(q))
+		if t.RecoveryOnly {
+			limit = ingestChunkSize
+		}
+		chunks := (len(q) + limit - 1) / limit
 		coldFirstOutput += time.Duration(chunks) * 15 * time.Second
 	}
 	resumeKey := keyFor(name, "media-resume", t.size)
@@ -202,7 +206,7 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 
 	var id string
 	acpStart := time.Now()
-	acpErr := runACP(acpCtx, q, name, paths, wrappedEmit, &id)
+	acpErr := runACPSession(acpCtx, q, name, paths, wrappedEmit, &id, "", t.RecoveryOnly)
 	if timer != nil {
 		timer.Stop()
 	}
