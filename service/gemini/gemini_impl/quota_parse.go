@@ -12,11 +12,18 @@ import (
 
 var (
 	quotaDiagnosticRE  = regexp.MustCompile(`(?i)\b(?:http(?:/\d(?:\.\d)?)?\s+(?:status\s+)?429|status(?: code)?[: ]+429|429 too many requests|ratelimitexceeded)\b`)
-	quotaExplicitRE    = regexp.MustCompile(`(?i)\b(?:quota\s+(?:is\s+)?(?:exhausted|exceeded)|resource_exhausted)\b`)
+	quotaExplicitRE    = regexp.MustCompile(`(?i)\b(?:quota\s+(?:is\s+)?(?:exhausted|exceeded)|resource_exhausted|third-party quota reached|5-hour third-party usage limit reached)\b`)
 	quotaStatusRE      = regexp.MustCompile(`(?i)^(?:429|resource_exhausted)$`)
 	quotaKeyNormalizer = strings.NewReplacer("_", "", "-", "")
 	durationRE         = regexp.MustCompile(`^(\d+(?:\.\d+)?)s$`)
+	quotaResetRE       = regexp.MustCompile(`(?i)\bResets in ([0-9hms]+)\b`)
 )
+
+// ACP can deliver a quota warning as an ordinary text chunk followed by end_turn.
+func isQuotaWarning(text string) bool {
+	text = strings.TrimSpace(text)
+	return strings.HasPrefix(text, "⚠ Third-party quota reached.") || strings.HasPrefix(text, "⚠ 5-hour third-party usage limit reached.")
+}
 
 // quotaFromError extracts explicit quota and retry diagnostics from an upstream
 // error payload. It deliberately does not inspect arbitrary success prose.
@@ -41,6 +48,11 @@ func quotaFromError(payload any, now time.Time) *QuotaError {
 		case string:
 			if quotaExplicitRE.MatchString(x) || quotaDiagnosticRE.MatchString(x) {
 				found = true
+				if match := quotaResetRE.FindStringSubmatch(x); len(match) == 2 {
+					if d, err := time.ParseDuration(match[1]); err == nil && d > 0 && d <= 24*time.Hour {
+						setLater(q, now.Add(d))
+					}
+				}
 			}
 		case map[string]any:
 			if isRetryInfo(x) {

@@ -584,7 +584,9 @@ func (a *AntigravityAdapter) clientToolResponse(ctx context.Context, prompt, mod
 	}
 	question := mask(prompt)
 	budget := 55 * time.Second
-	if _, ok := a.geminiService.(*gemini_impl.GeminiService); ok && len(paths) == 0 {
+	if len(paths) > 0 {
+		budget = gemini_impl.MediaToolBudget(len(question))
+	} else if _, ok := a.geminiService.(*gemini_impl.GeminiService); ok {
 		if route, selected, skip := gemini_impl.ClientToolPolicy(len(question)); selected != 0 {
 			session.PinClientToolPolicy(route, skip)
 			budget = selected

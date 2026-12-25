@@ -381,6 +381,25 @@ func (s *GeminiService) clientTurnRaw(ctx context.Context, t *ToolSession, q, na
 	return t.receive(route == "file")
 }
 
+const ingestChunkSize = ingestLimit - 4096
+
+func ingestChunks(b []byte) [][]byte {
+	start := 0
+	chunks := make([][]byte, 0, (len(b)+ingestLimit-1)/ingestLimit)
+	for start < len(b) {
+		end := min(start+ingestChunkSize, len(b))
+		for end < len(b) && !utf8.RuneStart(b[end]) {
+			end--
+		}
+		if end == start {
+			return nil
+		}
+		chunks = append(chunks, b[start:end])
+		start = end
+	}
+	return chunks
+}
+
 func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string, *model.GeminiStatus, error) {
 	var err error
 	if !utf8.Valid(b) {
@@ -389,19 +408,7 @@ func (t *ToolSession) receivePlainChunks(ctx context.Context, b []byte) (string,
 	if err = t.launch(ctx, false); err != nil {
 		return "", nil, err
 	}
-	start := 0
-	chunks := make([][]byte, 0, (len(b)+ingestLimit-1)/ingestLimit)
-	for start < len(b) {
-		end := min(start+ingestLimit-4096, len(b))
-		for end < len(b) && !utf8.RuneStart(b[end]) {
-			end--
-		}
-		if end == start {
-			return "", nil, errFileSetup
-		}
-		chunks = append(chunks, b[start:end])
-		start = end
-	}
+	chunks := ingestChunks(b)
 	for part, chunk := range chunks {
 		content := fmt.Sprintf("Data segment %d/%d of the assembled prompt follows. Preserve it in order; do not answer until final segment. Reply exactly ACK %d/%d.\n%s", part+1, len(chunks), part+1, len(chunks), string(chunk))
 		if err = t.sendPlainTurn(content); err != nil {

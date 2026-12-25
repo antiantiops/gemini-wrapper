@@ -16,6 +16,14 @@ const (
 	mediaResumeCold   = 21 * time.Second
 )
 
+// MediaToolBudget covers all ingest turns, final generation and any recovery.
+func MediaToolBudget(size int) time.Duration {
+	if size > ingestLimit {
+		return 300 * time.Second
+	}
+	return 55 * time.Second
+}
+
 func mediaSize(paths []string) int {
 	var total int64
 	for _, p := range paths {
@@ -92,9 +100,6 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if t.attempt == 0 && len(q) > argvLimit {
-		return errors.New("media prompt exceeds 100 KiB")
-	}
 	if t.attempt >= 2 {
 		return ErrTransportUnavailable
 	}
@@ -130,6 +135,12 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 	t.attempt++
 
 	acpKey := keyFor(name, "acp", t.size)
+	coldFirstOutput := 30 * time.Second
+	if len(q) > ingestLimit {
+		acpKey = keyFor(name, "acp-multi", len(q))
+		chunks := (len(q) + ingestChunkSize - 1) / ingestChunkSize
+		coldFirstOutput += time.Duration(chunks) * 15 * time.Second
+	}
 	resumeKey := keyFor(name, "media-resume", t.size)
 	remaining := time.Until(deadline)
 	if !allowed(acpKey, remaining, 0, true) {
@@ -149,7 +160,7 @@ func (s *GeminiService) mediaTurnRaw(ctx context.Context, t *ToolSession, q, nam
 	reserve := mediaEstimate(resumeKey, mediaResumeCold) + 2*time.Second
 	if remaining > reserve && allowed(resumeKey, remaining, mediaResumeCold, false) {
 		// Leave room for recovery even when the caller allows long generations.
-		wait := min(remaining-reserve, max(5*time.Second, mediaEstimate(acpKey, 30*time.Second)*3/2))
+		wait := min(remaining-reserve, max(5*time.Second, mediaEstimate(acpKey, coldFirstOutput)*3/2))
 		slog.Info("media_budget", "remaining_ms", remaining.Milliseconds(), "first_output_ms", wait.Milliseconds(), "reserve_ms", reserve.Milliseconds())
 		timer = time.AfterFunc(wait, func() {
 			mu.Lock()

@@ -29,6 +29,9 @@ func (s *GeminiService) RunQuotaTurn(name string, run func() error) (err error) 
 func (s *GeminiService) askOnce(q, name string) (answer string, status *model.GeminiStatus, err error) {
 	err = s.RunQuotaTurn(name, func() error {
 		answer, status, err = s.askOnceRaw(q, name)
+		if err == nil && isQuotaWarning(answer) {
+			return quotaFromError(answer, time.Now())
+		}
 		if err == nil && isJetskiDiagnostic(answer) {
 			status, err = jetskiDiagnosticError(answer)
 			answer = ""

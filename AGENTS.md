@@ -12,8 +12,8 @@ Requests with declared `tools` take the client-tool path first. For Chat Complet
 | --- | --- | --- |
 | Text up to 100 KiB | `wrapper-inference` | CLI `--print`; stream deltas for SSE |
 | Text over 100 KiB | `wrapper-input` | Request-scoped MCP `read_chunk`; verify every chunk before accepting output |
-| Image or audio with up to 100 KiB of prompt text | `wrapper-inference` | Agent Client Protocol (ACP) over stdio; send inline media blocks |
-| Media with more than 100 KiB of prompt text | None | Reject; never truncate or fall back to native file access |
+| Image or audio with up to 128 KiB of prompt text | `wrapper-inference` | Agent Client Protocol (ACP) over stdio; send inline media blocks |
+| Media with more than 128 KiB of prompt text | `wrapper-inference` | Same-session ACP data turns, exact numbered acknowledgements, inline attachments on final turn only |
 
 **The caller selects the model.** Use `resolveModelName` for both CLI `--model` and ACP `session/set_model`. Normalize known aliases, pass other IDs through, and leave the AGY default untouched for an empty model or `antigravity-default`. For an explicit model, wait for the ACP acknowledgment before `session/prompt`. Never pin a model in an agent definition.
 
@@ -29,7 +29,7 @@ Requests with declared `tools` take the client-tool path first. For Chat Complet
 AGY proposes a call; the external client executes it. Validate the tool name, arguments and `tool_choice` before returning calls, including supported Responses API function calls. Never execute a client's tool inside the wrapper.
 
 - Custom File stages up to 128 KiB privately and sends verified content on NDJSON stdin; never enable native reads. Preserve `ClientTurn` in `adaptive.go`: argv for short prompts, private file or request-local MCP chunks when needed. Check required file offsets or chunk coverage and a successful terminal result. Preserve transport health checks and cleanup.
-- Share one 55-second budget across at most two attempts. Transport fallback and corrective retry compete for the same retry slot. Return a structured error rather than silently switching models.
+- Share one budget (55 seconds; 300 for media over 128 KiB or text tools over 250 KiB) across at most two attempts. Transport fallback and corrective retry compete for the same retry slot. Return a structured error rather than silently switching models.
 - Buffer client-tool SSE until output is validated. Do not send speculative arguments or a role-only chunk to keep the connection open.
 
 ## Verify changes

@@ -59,10 +59,6 @@ func (s *GeminiService) StreamWithFiles(ctx context.Context, question, modelName
 	if strings.TrimSpace(question) == "" {
 		return nil, fmt.Errorf("question is required")
 	}
-	const maxArgvPromptBytes = 100 * 1024
-	if len(question) > maxArgvPromptBytes {
-		return nil, fmt.Errorf("plain media prompt exceeds %d bytes", maxArgvPromptBytes)
-	}
 	var session ToolSession
 	defer session.Close()
 	err := s.MediaTurn(ctx, &session, question, modelName, paths, emit)
@@ -262,7 +258,7 @@ func (s *GeminiService) streamRaw(ctx context.Context, question, modelName strin
 				}
 			}
 		}
-		if isJetskiDiagnostic(event.Delta) {
+		if isJetskiDiagnostic(event.Delta) || isQuotaWarning(event.Delta) {
 			if q := quotaFromError(event.Delta, time.Now()); q != nil {
 				abort()
 				return nil, q
@@ -334,6 +330,9 @@ func parseAgyStreamEvent(line []byte) (StreamEvent, error) {
 		}
 	}
 	if result, ok := raw["result"].(map[string]interface{}); ok {
+		if text, _ := result["response"].(string); isQuotaWarning(text) {
+			return event, quotaFromError(text, time.Now())
+		}
 		if state, _ := result["status"].(string); strings.EqualFold(state, "ERROR") || strings.EqualFold(state, "FAILED") {
 			if q := quotaResult(raw); q != nil {
 				return event, q

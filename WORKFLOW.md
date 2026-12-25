@@ -18,8 +18,8 @@ flowchart TD
     G -->|Invalid| H[Structured error]
     F -->|No| H
     I -->|No| B{Nonempty tools list?}
-    I -->|Yes| J{Prompt over 100 KiB?}
-    J -->|Yes| K[Reject without truncation]
+    I -->|Yes| J{Prompt over 128 KiB?}
+    J -->|Yes| K[Same-session ACP data turns] --> L
     J -->|No| L[wrapper-inference: inline ACP media]
     B -->|No| M{Prompt over 100 KiB?}
     M -->|Yes| N[wrapper-input: CLI plus MCP chunks]
@@ -72,7 +72,7 @@ A permission denial can stop execution but still leave the model planning a shel
 
 ### Early media recovery
 
-[MediaTurn](service/gemini/gemini_impl/media.go) monitors time to first nonblank output. With sufficient budget and healthy CLI resume, reserve its P95 (cold: 21 s) plus 2 s. Stop waiting at the earlier of that cutoff and 1.5 times ACP P95 (cold: 45 s wait, floor: 5 s). After first content, never replace the stream. Plain media shares one configured CLI timeout with recovery; tool requests also have the 55 s cap. A cutoff measures silence, not proof of upstream failure.
+[MediaTurn](service/gemini/gemini_impl/media.go) monitors time to first nonblank output. With sufficient budget and healthy CLI resume, reserve its P95 (cold: 21 s) plus 2 s. Stop waiting at the earlier of that cutoff and 1.5 times ACP P95 (cold: 45 s wait, floor: 5 s). After first content, never replace the stream. Plain media shares one configured CLI timeout with recovery; media tool requests share a 55 s cap, raised to 300 s above 128 KiB. Long media uses a separate health bucket and adds 15 s per estimated segment to the cold estimate. Each UTF-8 data segment reserves 4 KiB for framing, requires its numbered ACK and end_turn, and emits nothing to the client. Only the final prompt includes inline attachments. Partial ingestion cannot resume. ACKs prove synchronization, not recall. A cutoff measures silence, not proof of upstream failure.
 
 Stop and reap ACP before launching restricted CLI `--conversation` with a short stdin continuation. Require the request session UUID and byte-for-byte matching ordered `.user_uploaded` artifacts. CLI must report the same ID and no native operations. No text-only replay: if ACP is unavailable before upload, the circuit is open, bytes differ, a forbidden tool occurs, or time is insufficient, return an error. A saved attachment alone cannot guarantee model comprehension. At most one fallback or validation correction, never both.
 
@@ -109,7 +109,7 @@ sequenceDiagram
 
 Known model aliases are normalized. Other model IDs pass through to AGY. An empty model or `antigravity-default` leaves the AGY default in place. Neither custom agent pins a model.
 
-**Same input size, different decisions:** 120 KiB of text with tools normally starts on file. Without tools it uses `wrapper-input` and MCP. With a picture and no tools it is rejected because the assembled media prompt exceeds 100 KiB.
+**Same input size, different decisions:** 120 KiB of text with tools normally starts on MCP. Without tools it uses `wrapper-input` and MCP. With a picture and no tools it uses one inline ACP turn.
 
 ## Verify changes
 
